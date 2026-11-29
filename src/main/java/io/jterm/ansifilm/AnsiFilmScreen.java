@@ -127,6 +127,8 @@ public class AnsiFilmScreen extends WindowImpl {
     private volatile ScreenBuffer lastEmitted;
     /** The next frame index to emit; playback and tests emit strictly forward. */
     private int nextFrameToEmit;
+    /** The index of the last FULLY-emitted frame; -1 before any frame (the playhead accessor's source of truth). */
+    private int lastFrameIndex = -1;
     private final AtomicBoolean playing = new AtomicBoolean(false);
     private final AtomicBoolean exited = new AtomicBoolean(false);
     /** SPACE: the current frame's remaining time is consumed on next wait check. */
@@ -142,12 +144,35 @@ public class AnsiFilmScreen extends WindowImpl {
      *               quit) on the playback thread
      */
     public AnsiFilmScreen(AnsiFilm film, TextGUI gui, Runnable onExit) {
+        this(film, gui, onExit, 0);
+    }
+
+    /**
+     * Creates the film screen with a SEEK-AT-OPEN start index: the playback
+     * begins AT {@code startFrame} (the BBS's resume path passes the frame
+     * the user left off on; a fresh watch passes 0). The seek rides the
+     * ordinary init path — the playhead simply starts there, so the first
+     * emitted frame is the {@code startFrame}th body, emitted as a FULL
+     * repaint by the unchanged {@code previousFrame == null} law (deltas only
+     * after). The index is clamped into {@code [0, frameCount-1]}: a stale
+     * progress mark against a since-shrunk pack resumes at frame 0 or the
+     * last frame, never past the film, never a throw from the constructor.
+     *
+     * @param film       the parsed film; never null
+     * @param gui        the hosting GUI (its screen's terminal is the playback
+     *                   sink); never null
+     * @param onExit     the single-exit hand-off; runs exactly once (film end
+     *                   or quit) on the playback thread
+     * @param startFrame the 0-based frame index to begin playback at (clamped)
+     */
+    public AnsiFilmScreen(AnsiFilm film, TextGUI gui, Runnable onExit, int startFrame) {
         super("film");
         this.film = java.util.Objects.requireNonNull(film, "film");
         this.gui = java.util.Objects.requireNonNull(gui, "gui (the film screen plays on its terminal)");
         this.terminal = resolveTerminal(gui);
         this.onExit = onExit;
         this.sgr = new DefaultScreen.SgrStateTracker(terminal::colorDepth);
+        this.nextFrameToEmit = Math.max(0, Math.min(startFrame, film.frameCount() - 1));
         setHints(List.of(WindowHint.FULLSCREEN, WindowHint.NO_DECORATIONS));
     }
 
@@ -190,6 +215,10 @@ public class AnsiFilmScreen extends WindowImpl {
      * The public paths wire {@code System::currentTimeMillis} and the
      * terminal's blocking input poll — the render loop receives next frames
      * only after the declared durations (the pacing law), never by busy-wait.
+     * A seek-at-open start runs the identical loop from the seeded playhead:
+     * the first emitted frame is the start frame (a FULL repaint, the
+     * {@code previousFrame == null} law at any index — a resume repaints the
+     * screen from scratch), then deltas follow as for a frame-1 start.
      *
      * @param clock the pacing clock
      * @param input the input source (keys consumed between frames)
@@ -299,6 +328,26 @@ public class AnsiFilmScreen extends WindowImpl {
         return nextFrameToEmit >= film.frameCount();
     }
 
+    /**
+     * @return the index of the last FULLY-emitted frame — the frame the user
+     *         left off on (the frame fully on screen at the exit event, per
+     *         the BBS's film-progress law: the saved resume mark) — or -1
+     *         before any frame was emitted (a seek-at-open player that never
+     *         emitted still has no mark to save).
+     */
+    public int playedFrame() {
+        return lastFrameIndex;
+    }
+
+    /**
+     * @return true when the playback reached its natural end (every frame,
+     *         including the last, was emitted) — the completion condition the
+     *         BBS's progress write distinguishes from a mid-film quit.
+     */
+    public boolean playedToEnd() {
+        return nextFrameToEmit >= film.frameCount();
+    }
+
     /** Law-test seam: runs the single exit (removes + resync + callback once). */
     void quitForFilmTests() {
         exitNowOnce();
@@ -391,6 +440,9 @@ public class AnsiFilmScreen extends WindowImpl {
         // FLUSH-BOUNDARY LAW: the frame reaches the wire before the next one
         // is even computed; the ESU closed this frame above.
         terminal.flush();
+        // The frame is fully on the wire: the playhead accessor's mark moves
+        // here (the BBS saves exactly this index at the exit event).
+        lastFrameIndex = index;
         // GC law (Joe, 2026-11-21): the delta baseline was a fresh buffer +
         // copy per frame. Same-shape frames reuse it in place — emission
         // above already finished reading it, and the next frame's delta pass

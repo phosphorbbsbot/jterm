@@ -156,6 +156,9 @@ public class Table extends AbstractComponent implements TableModelListener {
     // or so and then after that it goes back to the regular attributes" — a
     // market-data table opts in via setUpdateHighlightMillis; 0 (the default)
     // means no highlighting, so every existing table renders unchanged.
+    // Row adds/removes REMAP the stamps with their rows (Joe, 2026-12-04:
+    // "I want the highlights to move along with the row adds and deletes");
+    // only STRUCTURE_CHANGED drops stamps whole.
 
     /** Cells recently updated by CELLS_CHANGED / ROWS_CHANGED events: cellKey(row, col) → wall-clock stamp. */
     private final ConcurrentHashMap<Long, Long> recentUpdates = new ConcurrentHashMap<>();
@@ -236,6 +239,62 @@ public class Table extends AbstractComponent implements TableModelListener {
     }
 
     /**
+     * Remaps flash stamps after {@code block} rows landed AT/AFTER
+     * {@code insertRow} (indexing: post-change). Stamps below the insertion
+     * point slide down with their rows; stamps above keep their index. A stamp
+     * can only exist at a pre-change row &lt; old row count, so no stamp ever
+     * lands beyond the model.
+     */
+    private void remapStampsAfterRowInsert(int insertRow, int block) {
+        if (recentUpdates.isEmpty()) {
+            return;
+        }
+        var remapped = new java.util.HashMap<Long, Long>(recentUpdates.size() * 2);
+        recentUpdates.forEach((key, stamp) -> {
+            int r = (int) (key >> 32);
+            int c = (int) (key & 0xFFFFFFFFL);
+            if (r >= insertRow) {
+                r += block;
+            }
+            remapped.put(cellKey(r, c), stamp);
+        });
+        recentUpdates.clear();
+        recentUpdates.putAll(remapped);
+        ensureExpiryTimerArmed();
+    }
+
+    /**
+     * Remaps flash stamps after rows {@code [removedFirst..removedLast]} were
+     * deleted: stamps above keep their index, stamps inside the removed block
+     * DIE with their content (the successor slot must not inherit a flash it
+     * didn't earn), stamps below slide up by the block size.
+     */
+    private void remapStampsAfterRowRemoval(int removedFirst, int removedLast) {
+        if (recentUpdates.isEmpty()) {
+            return;
+        }
+        int block = removedLast - removedFirst + 1;
+        var remapped = new java.util.HashMap<Long, Long>(recentUpdates.size() * 2);
+        recentUpdates.forEach((key, stamp) -> {
+            int r = (int) (key >> 32);
+            int c = (int) (key & 0xFFFFFFFFL);
+            if (r < removedFirst) {
+                remapped.put(key, stamp);
+            } else if (r > removedLast) {
+                remapped.put(cellKey(r - block, c), stamp);
+            }
+            // r inside the removed block: the content is gone — stamp dies.
+        });
+        recentUpdates.clear();
+        recentUpdates.putAll(remapped);
+        if (recentUpdates.isEmpty()) {
+            stopExpiryTimer();
+        } else {
+            ensureExpiryTimerArmed();
+        }
+    }
+
+    /**
      * Retires expired stamps and repaints. Runs on the expiry timer thread
      * AND inline from setUpdateHighlightMillis/tableChanged — the CHM keeps
      * the concurrent sweeps safe.
@@ -307,11 +366,19 @@ public class Table extends AbstractComponent implements TableModelListener {
             }
         }
         // Update-highlight stamping (Joe, 2026-12-04): content changes flash the
-        // touched cells; structure changes re-anchor row indices, so a stamp
-        // keyed to a stale index would flash the WRONG content — the same
-        // anchoring discipline as the selection block above. Drop stamps whole.
+        // touched cells. Row ADDS/REMOVES remap the stamps ALONG with the rows
+        // (Joe: "I want the highlights to move along with the row adds and
+        // deletes") — above-shifted content keeps its flash, the flashed
+        // content itself moving up/down carries the flash to its new index, and
+        // a deleted flashed row's stamp dies with it (a successor slot never
+        // inherits a flash it didn't earn). Only STRUCTURE_CHANGED drops whole:
+        // a wholesale re-layout cannot be mapped index-to-index.
         if (e.type() == TableModelEventType.CELLS_CHANGED || e.type() == TableModelEventType.ROWS_CHANGED) {
             stampRecentUpdates(e);
+        } else if (e.type() == TableModelEventType.ROWS_ADDED) {
+            remapStampsAfterRowInsert(e.firstRow(), e.lastRow() - e.firstRow() + 1);
+        } else if (e.type() == TableModelEventType.ROWS_REMOVED) {
+            remapStampsAfterRowRemoval(e.firstRow(), e.lastRow());
         } else if (!recentUpdates.isEmpty()) {
             recentUpdates.clear();
             stopExpiryTimer();

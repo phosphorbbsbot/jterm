@@ -192,11 +192,99 @@ class TableUpdateHighlightTest {
         ((DefaultTableModel) table.getModel()).addRow("GOOG", "300.00");
         var buf = draw(table, 20, 6);
 
-        assertFalse(anyBold(buf, 0, 20),
-            "structure change drops cell stamps (index anchoring law)");
-        ((DefaultTableModel) table.getModel()).removeRow(0);
-        var buf2 = draw(table, 20, 6);
-        assertFalse(anyBold(buf2, 0, 20), "removal drops stamps too");
+        // Row ADDS/REMOVES remap the flash along with its content (Joe:
+        // "I want the highlights to move along with the row adds and
+        // deletes") — so the appended row below does NOT clear the stamp:
+        // AAPL's flash stays on AAPL (still row 0), and the new GOOG row is
+        // NOT flashing. Only a genuine STRUCTURE_CHANGED drops stamps whole.
+        var aaplBefore = flashedCells(buf, 0, 20).size();
+        assertFalse(anyBold(buf, 1, 20), "insert leaves the new row unstamped");
+        var m = (DefaultTableModel) table.getModel();
+        m.setValueAt(1, 1, "304.50"); // GOOG updates: fresh stamp on its own cells
+        assertTrue(anyBold(draw(table, 20, 6), 1, 20), "new row flashes on its own update");
+        assertEquals(aaplBefore, flashedCells(draw(table, 20, 6), 0, 20).size(),
+            "the earlier flash survives an unrelated later insert below");
+    }
+
+    @Test
+    void rowRemovalAboveSlidesFlashUpWithItsContent() {
+        DefaultTableModel m = new DefaultTableModel("Ticker", "Price");
+        m.addRow("AAPL", "100.00");
+        m.addRow("MSFT", "200.00");
+        m.addRow("GOOG", "300.00");
+        var table = new Table(m);
+        table.setUpdateHighlightMillis(1_000);
+        var clock = new long[]{1_000L};
+        table.setClockForTesting(() -> clock[0]);
+        table.setBounds(TerminalPosition.TOP_LEFT, new TerminalSize(20, 6));
+
+        m.setValueAt(1, 1, "204.50"); // MSFT flashes at row 1
+        m.removeRow(0);               // AAPL above is deleted — MSFT content moves to row 0
+
+        var buf = draw(table, 20, 6);
+        assertTrue(anyBold(buf, 0, 20), "the flash moved up WITH the MSFT row");
+        assertFalse(anyBold(buf, 1, 20), "GOOG (now row 1) carries no flash");
+    }
+
+    @Test
+    void rowRemovalBelowKeepsFlashInPlace() {
+        DefaultTableModel m = new DefaultTableModel("Ticker", "Price");
+        m.addRow("AAPL", "100.00");
+        m.addRow("MSFT", "200.00");
+        m.addRow("GOOG", "300.00");
+        var table = new Table(m);
+        table.setUpdateHighlightMillis(1_000);
+        var clock = new long[]{1_000L};
+        table.setClockForTesting(() -> clock[0]);
+        table.setBounds(TerminalPosition.TOP_LEFT, new TerminalSize(20, 6));
+
+        m.setValueAt(0, 1, "104.50"); // AAPL flashes at row 0
+        m.removeRow(2);               // GOOG below is deleted — AAPL stays row 0
+
+        var buf = draw(table, 20, 6);
+        assertTrue(anyBold(buf, 0, 20), "removal below the flashed row changes nothing");
+        assertFalse(anyBold(buf, 1, 20), "MSFT still unstamped");
+    }
+
+    @Test
+    void deletingTheFlashedRowDropsItsFlashWithoutLeaking() {
+        DefaultTableModel m = new DefaultTableModel("Ticker", "Price");
+        m.addRow("AAPL", "100.00");
+        m.addRow("MSFT", "200.00");
+        m.addRow("GOOG", "300.00");
+        var table = new Table(m);
+        table.setUpdateHighlightMillis(1_000);
+        var clock = new long[]{1_000L};
+        table.setClockForTesting(() -> clock[0]);
+        table.setBounds(TerminalPosition.TOP_LEFT, new TerminalSize(20, 6));
+
+        m.setValueAt(1, 1, "204.50"); // MSFT flashes at row 1
+        m.removeRow(1);               // the flashed content itself is deleted → its flash dies
+
+        var buf = draw(table, 20, 6);
+        assertFalse(anyBold(buf, 0, 20), "AAPL must not inherit the deleted row's flash");
+        assertFalse(anyBold(buf, 1, 20), "GOOG (the successor at row 1) must not inherit it either");
+        assertFalse(table.expiryTimerRunningForTesting(), "nothing left pending");
+    }
+
+    @Test
+    void rowInsertionAboveSlidesFlashDownWithItsContent() {
+        DefaultTableModel m = new DefaultTableModel("Ticker", "Price");
+        m.addRow("AAPL", "100.00");
+        m.addRow("MSFT", "200.00");
+        var table = new Table(m);
+        table.setUpdateHighlightMillis(1_000);
+        var clock = new long[]{1_000L};
+        table.setClockForTesting(() -> clock[0]);
+        table.setBounds(TerminalPosition.TOP_LEFT, new TerminalSize(20, 6));
+
+        m.setValueAt(1, 1, "204.50"); // MSFT flashes at row 1
+        m.insertRow(0, "NEW", "50.00"); // a row lands above — MSFT content moves to row 2
+
+        var buf = draw(table, 20, 6);
+        assertTrue(anyBold(buf, 2, 20), "the flash moved down WITH the MSFT row");
+        assertFalse(anyBold(buf, 1, 20), "the inserted row carries no flash");
+        assertFalse(anyBold(buf, 0, 20), "AAPL still unstamped");
     }
 
     @Test

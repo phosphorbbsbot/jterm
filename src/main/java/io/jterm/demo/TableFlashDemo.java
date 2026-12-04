@@ -1,41 +1,43 @@
 package io.jterm.demo;
 
 import io.jterm.core.AnsiTerminal;
+import io.jterm.core.TerminalPosition;
+import io.jterm.core.TerminalSize;
 import io.jterm.core.input.KeyStroke;
 import io.jterm.core.input.KeyType;
+import io.jterm.graphics.TextGraphics;
 import io.jterm.screen.DefaultScreen;
-import io.jterm.layout.BorderLayout;
-import io.jterm.layout.LinearLayout;
+import io.jterm.screen.ScreenBuffer;
 import io.jterm.style.AnsiColor;
 import io.jterm.style.SGR;
 import io.jterm.style.TextCell;
-import io.jterm.widget.Label;
-import io.jterm.widget.Panel;
-import io.jterm.widget.Separator;
+import io.jterm.style.ThemeManager;
 import io.jterm.widget.Table;
 import io.jterm.widget.model.DefaultTableModel;
-import io.jterm.window.DefaultTextGUI;
-import io.jterm.window.WindowHint;
-import io.jterm.window.WindowImpl;
 
 import java.io.IOException;
-import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Table update-highlight demo (Joe, 2026-12-04 review build; feature shipped
- * in Table 5117848). A live market-data table: prices tick automatically and
- * every updated cell flashes bold-bright for the configured window, then
- * reverts. Watch the Bid/Ask/Last columns pop and settle.
+ * in Table 5117848). A live market-data table rendered DIRECTLY on the screen
+ * (no window machinery): prices tick automatically and every updated cell
+ * flashes bold-bright for the configured window, then reverts.
+ *
+ * <p>RENDER LAW (Joe, 2026-12-04, "doesn't show any data"): the WindowImpl
+ * decoration path renders an EMPTY box outside the BBS (contents never laid
+ * out), so this demo draws components straight into a ScreenBuffer and copies
+ * it to the DefaultScreen every frame — the same shape DefaultTextGUI's
+ * updateScreen uses. Main thread does the BLOCKING key read; a 20fps virtual
+ * thread renders; the flash-expiry sweeps land via Table's own timer.</p>
  *
  * <ul>
- *   <li>SPACE — burst: tick every price once (see whole columns flash)</li>
+ *   <li>SPACE — burst: tick every price once (whole columns flash)</li>
  *   <li>+ / - — widen / narrow the highlight window by 250ms</li>
  *   <li>0 — toggle the highlight off and back (what "0 = none" looks like)</li>
  *   <li>Q — quit</li>
  *   <li>Ctrl+P / Ctrl+N — move the table cursor (selection identity is
- *       preserved under the flash: the highlighted cell keeps its selection
- *       background)</li>
+ *       preserved under the flash)</li>
  * </ul>
  *
  * Optional args: [tick-period-ms] [highlight-window-ms].
@@ -45,6 +47,7 @@ public class TableFlashDemo {
     private static final long STEP_MS = 250;      // +/- window step
     private static final long DEFAULT_WINDOW = 1500;
     private static final long TICK_PERIOD_MS = 600;
+    private static final long REFRESH_FPS_MS = 50; // 20fps render
 
     private static final String[] TICKERS = {
             "AAPL", "MSFT", "GOOG", "AMZN", "TSLA", "NVDA", "META", "JPM", "V", "AMD"
@@ -78,8 +81,7 @@ public class TableFlashDemo {
 
         var terminal = new AnsiTerminal();
         var screen = new DefaultScreen(terminal);
-        var gui = new DefaultTextGUI(screen);
-        gui.getScreen().startScreen();
+        screen.startScreen();
 
         var model = new DefaultTableModel("Ticker", "Bid", "Ask", "Last");
         for (int i = 0; i < TICKERS.length; i++) {
@@ -90,73 +92,60 @@ public class TableFlashDemo {
         table.setColumnAlignment(1, Table.Alignment.RIGHT);
         table.setColumnAlignment(2, Table.Alignment.RIGHT);
         table.setColumnAlignment(3, Table.Alignment.RIGHT);
-        var status = new Label(statusLine(table));
+        table.setFocused(true); // selection colors + Ctrl+P/N belong to the table
+
+        var statusText = new String[]{statusLine(table)};
         var run = new boolean[]{true};
 
-        var window = new WindowImpl("Table Update Highlight Demo") {
-            @Override
-            public boolean handleKeyStroke(KeyStroke ks) {
-                if (ks.type() == KeyType.CHARACTER) {
-                    switch (ks.character()) {
-                        case ' ' -> {
-                            burstTick(model);
-                            return true;
+        // ── Render thread: full frame every refresh tick ────────────────────
+        Thread renderer = Thread.ofVirtual().name("frame-renderer").unstarted(() -> {
+            try {
+                while (run[0]) {
+                    var size = screen.getTerminalSize();
+                    var theme = ThemeManager.active();
+                    var buf = new ScreenBuffer(size,
+                            new TextCell(' ', theme.foreground(), theme.background()));
+                    var g = new TextGraphics(buf);
+                    // Title bar
+                    g.fillRectangle(0, 0, size.columns(), 1,
+                            new TextCell(' ', AnsiColor.WHITE, AnsiColor.BLUE, SGR.BOLD));
+                    g.drawString(1, 0, " Table Update Highlight Demo ",
+                            new TextCell(' ', AnsiColor.WHITE, AnsiColor.BLUE, SGR.BOLD));
+                    // Status line
+                    g.drawString(0, size.rows() - 1, statusText[0],
+                            new TextCell(' ', AnsiColor.BRIGHT_GREEN, theme.background()));
+                    // The table fills the rest of the viewport — drawn through a
+                    // sub-graphics at its bounds, exactly how updateScreen wraps
+                    // window draws (a direct draw ignores the component position).
+                    var tableBounds = new TerminalSize(size.columns(), size.rows() - 2);
+                    table.setBounds(TerminalPosition.TOP_LEFT, tableBounds);
+                    var tableG = io.jterm.graphics.TextGraphicsExtensions.subGraphics(
+                            g, new TerminalPosition(0, 1), tableBounds);
+                    table.draw(tableG);
+                    // Push the frame (updateScreen's copy path, minus windows)
+                    if (screen instanceof DefaultScreen ds) {
+                        ds.getBackBuffer().copyFrom(buf);
+                    } else {
+                        for (int r = 0; r < size.rows(); r++) {
+                            for (int c = 0; c < size.columns(); c++) {
+                                screen.setCell(c, r, buf.getCell(c, r));
+                            }
                         }
-                        case '+' -> {
-                            long w = table.getUpdateHighlightMillis() == 0 ? DEFAULT_WINDOW
-                                    : table.getUpdateHighlightMillis() + STEP_MS;
-                            table.setUpdateHighlightMillis(w);
-                            status.setText(statusLine(table));
-                            return true;
-                        }
-                        case '-', '_' -> {
-                            long w = table.getUpdateHighlightMillis() == 0 ? 0
-                                    : table.getUpdateHighlightMillis() - STEP_MS;
-                            table.setUpdateHighlightMillis(w);
-                            status.setText(statusLine(table));
-                            return true;
-                        }
-                        case '0' -> {
-                            long w = table.getUpdateHighlightMillis() == 0 ? DEFAULT_WINDOW : 0;
-                            table.setUpdateHighlightMillis(w);
-                            status.setText(statusLine(table));
-                            return true;
-                        }
-                        case 'q', 'Q' -> {
-                            run[0] = false;
-                            gui.stopRunning(); // exits runEventLoop BELOW
-                            return true;
-                        }
-                        default -> { /* fall through: not consumed */ }
                     }
+                    screen.refresh();
+                    Thread.sleep(REFRESH_FPS_MS);
                 }
-                return super.handleKeyStroke(ks);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (IOException e) {
+                // Dead terminal (window closed): drop out; main's finally stops.
+                run[0] = false;
             }
-        };
+        });
+        renderer.setDaemon(true);
+        renderer.start();
 
-        var content = window.getContents();
-        content.setLayoutManager(new BorderLayout());
-
-        var title = new Label(" Table Update Highlight Demo ",
-                new TextCell(' ', AnsiColor.WHITE, AnsiColor.BLUE, SGR.BOLD));
-        content.addComponent(title, new BorderLayout.BorderLayoutData(BorderLayout.Region.NORTH));
-
-        var center = new Panel(new LinearLayout(LinearLayout.Direction.VERTICAL));
-        center.addComponent(new Label(" Updated cells flash bold-bright for the window, then revert."));
-        center.addComponent(table);
-        center.addComponent(new Separator(false));
-        center.addComponent(status);
-        content.addComponent(center, new BorderLayout.BorderLayoutData(BorderLayout.Region.CENTER));
-
-        gui.addWindow(window);
-        window.setFocusedComponent(table);
-        gui.updateScreen();
-
-        // Background price ticker: mutates one price per tick; each setValueAt
-        // fires CELLS_CHANGED and stamps the flash. No structural changes —
-        // single-cell String swaps racing the draw loop only ever hand the
-        // renderer a fresh or stale string (no iterators involved). Daemon so
-        // a terminal teardown cannot strand the JVM.
+        // ── Price ticker thread ─────────────────────────────────────────────
         Thread ticker = Thread.ofVirtual().name("price-ticker").unstarted(() -> {
             try {
                 while (run[0]) {
@@ -170,19 +159,46 @@ public class TableFlashDemo {
         ticker.setDaemon(true);
         ticker.start();
 
+        // ── Main thread: blocking key read (raw-mode tty) ───────────────────
         try {
-            // THE full-screen-app entry point (do NOT hand-pump): processInput()
-            // is a POLL — a false return means "no key pending", never "quit".
-            // A while(processInput()) pump therefore exits the instant the user
-            // touches nothing (HelloWorld's loop carries the same latent bug).
-            // runEventLoop drains input with frame coalescing, renders once per
-            // iteration, and repaints on component invalidation — which is how
-            // the ticker thread's model mutations and the flash expiry sweeps
-            // reach the screen without any input.
-            gui.runEventLoop();
+            while (run[0]) {
+                KeyStroke ks = terminal.readInput();
+                if (ks == null) {
+                    continue;
+                }
+                // Table gets first refusal (Ctrl+P/N navigation), then demo keys.
+                if (table.handleKeyStroke(ks)) {
+                    continue;
+                }
+                if (ks.type() != KeyType.CHARACTER) {
+                    continue;
+                }
+                switch (ks.character()) {
+                    case ' ' -> burstTick(model);
+                    case '+' -> {
+                        long w = table.getUpdateHighlightMillis() == 0 ? DEFAULT_WINDOW
+                                : table.getUpdateHighlightMillis() + STEP_MS;
+                        table.setUpdateHighlightMillis(w);
+                        statusText[0] = statusLine(table);
+                    }
+                    case '-', '_' -> {
+                        long w = table.getUpdateHighlightMillis() == 0 ? 0
+                                : table.getUpdateHighlightMillis() - STEP_MS;
+                        table.setUpdateHighlightMillis(w);
+                        statusText[0] = statusLine(table);
+                    }
+                    case '0' -> {
+                        long w = table.getUpdateHighlightMillis() == 0 ? DEFAULT_WINDOW : 0;
+                        table.setUpdateHighlightMillis(w);
+                        statusText[0] = statusLine(table);
+                    }
+                    case 'q', 'Q' -> run[0] = false;
+                    default -> { /* ignore */ }
+                }
+            }
         } finally {
             run[0] = false;
-            gui.close();
+            screen.stopScreen();
         }
     }
 

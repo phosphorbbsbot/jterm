@@ -71,9 +71,8 @@ public class TableFlashDemo {
      *
      * @param args optional [tick-period-ms] [highlight-window-ms]
      * @throws IOException if the terminal cannot be initialized
-     * @throws InterruptedException if the main pump is interrupted
      */
-    public static void main(String[] args) throws IOException, InterruptedException {
+    public static void main(String[] args) throws IOException {
         long tickPeriodMs = args.length > 0 ? Long.parseLong(args[0]) : TICK_PERIOD_MS;
         long windowMs = args.length > 1 ? Long.parseLong(args[1]) : DEFAULT_WINDOW;
 
@@ -125,6 +124,7 @@ public class TableFlashDemo {
                         }
                         case 'q', 'Q' -> {
                             run[0] = false;
+                            gui.stopRunning(); // exits runEventLoop BELOW
                             return true;
                         }
                         default -> { /* fall through: not consumed */ }
@@ -171,12 +171,15 @@ public class TableFlashDemo {
         ticker.start();
 
         try {
-            while (run[0] && gui.processInput()) {
-                gui.updateScreen();
-                Thread.sleep(20);
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+            // THE full-screen-app entry point (do NOT hand-pump): processInput()
+            // is a POLL — a false return means "no key pending", never "quit".
+            // A while(processInput()) pump therefore exits the instant the user
+            // touches nothing (HelloWorld's loop carries the same latent bug).
+            // runEventLoop drains input with frame coalescing, renders once per
+            // iteration, and repaints on component invalidation — which is how
+            // the ticker thread's model mutations and the flash expiry sweeps
+            // reach the screen without any input.
+            gui.runEventLoop();
         } finally {
             run[0] = false;
             gui.close();

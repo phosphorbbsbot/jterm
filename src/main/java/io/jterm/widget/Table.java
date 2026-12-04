@@ -184,7 +184,11 @@ public class Table extends AbstractComponent implements TableModelListener {
         sweepExpired();
     }
 
-    /** Returns the current highlight window in milliseconds (0 = off). */
+    /**
+     * Returns the current highlight window in milliseconds.
+     *
+     * @return the highlight window in milliseconds (0 = off)
+     */
     public long getUpdateHighlightMillis() {
         return updateHighlightMillis;
     }

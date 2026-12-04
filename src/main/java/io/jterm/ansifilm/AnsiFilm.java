@@ -203,12 +203,20 @@ public final class AnsiFilm {
 
     // ── accessors ───────────────────────────────────────────────────────
 
-    /** @return the film's declared dims. */
+    /**
+     * Returns the film's declared dims.
+     *
+     * @return the film's declared dims
+     */
     public TerminalSize size() {
         return size;
     }
 
-    /** @return the number of frames (equal to the header COUNT). */
+    /**
+     * Returns the number of frames.
+     *
+     * @return the number of frames (equal to the header COUNT)
+     */
     public int frameCount() {
         return frames.size();
     }
@@ -224,7 +232,11 @@ public final class AnsiFilm {
         return frames.get(index);
     }
 
-    /** @return all frames, in play order. */
+    /**
+     * Returns every frame.
+     *
+     * @return all frames, in play order
+     */
     public List<Frame> frames() {
         return frames;
     }

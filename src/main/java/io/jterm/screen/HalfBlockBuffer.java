@@ -84,6 +84,7 @@ public final class HalfBlockBuffer {
      *
      * @param columns grid width in columns
      * @param subRows sub-cell rows (odd tolerated; pairs are rounded up)
+     * @return a new half-block grid ready for {@link #setSubCell} painting
      */
     public static HalfBlockBuffer forSubRows(int columns, int subRows) {
         return new HalfBlockBuffer(columns, subRows, true);
@@ -96,17 +97,29 @@ public final class HalfBlockBuffer {
         return n;
     }
 
-    /** @return grid width in columns. */
+    /**
+     * Returns the grid width.
+     *
+     * @return grid width in columns
+     */
     public int columns() {
         return columns;
     }
 
-    /** @return grid height in cell rows (the sub-rows paired up). */
+    /**
+     * Returns the grid height in cell rows.
+     *
+     * @return grid height in cell rows (the sub-rows paired up)
+     */
     public int rows() {
         return (subRows + 1) / 2;
     }
 
-    /** @return grid height in sub-rows (twice {@link #rows()} for even grids). */
+    /**
+     * Returns the grid height in sub-rows.
+     *
+     * @return grid height in sub-rows (twice {@link #rows()} for even grids)
+     */
     public int subRows() {
         return subRows;
     }

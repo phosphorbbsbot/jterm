@@ -83,7 +83,11 @@ public class AnsiFilmScreen extends WindowImpl {
 
     /** The pacing clock of the playback loop (the real path: wall time). */
     public interface FrameClock {
-        /** @return the current time in milliseconds. */
+        /**
+         * Returns the current time in milliseconds.
+         *
+         * @return the current time in milliseconds
+         */
         long nowMillis();
     }
 
@@ -329,20 +333,24 @@ public class AnsiFilmScreen extends WindowImpl {
     }
 
     /**
+     * Returns the resume mark's frame index.
+     *
      * @return the index of the last FULLY-emitted frame — the frame the user
      *         left off on (the frame fully on screen at the exit event, per
      *         the BBS's film-progress law: the saved resume mark) — or -1
      *         before any frame was emitted (a seek-at-open player that never
-     *         emitted still has no mark to save).
+     *         emitted still has no mark to save)
      */
     public int playedFrame() {
         return lastFrameIndex;
     }
 
     /**
+     * Returns whether playback finished naturally.
+     *
      * @return true when the playback reached its natural end (every frame,
      *         including the last, was emitted) — the completion condition the
-     *         BBS's progress write distinguishes from a mid-film quit.
+     *         BBS's progress write distinguishes from a mid-film quit
      */
     public boolean playedToEnd() {
         return nextFrameToEmit >= film.frameCount();

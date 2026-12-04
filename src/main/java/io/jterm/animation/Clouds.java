@@ -65,7 +65,10 @@ public class Clouds implements AnimatedBackground {
     public Clouds() {
     }
 
-    /** Constructs the ambient cloud deck pre-sized for the given terminal. */
+    /** Constructs the ambient cloud deck pre-sized for the given terminal.
+     *
+     * @param preferredSize the terminal the deck should fill at open
+     */
     public Clouds(TerminalSize preferredSize) {
         onResize(preferredSize);
     }

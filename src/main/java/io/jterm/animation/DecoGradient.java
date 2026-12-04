@@ -50,7 +50,10 @@ public class DecoGradient implements AnimatedBackground {
     public DecoGradient() {
     }
 
-    /** Constructs the ambient wash pre-sized for the given terminal. */
+    /** Constructs the ambient wash pre-sized for the given terminal.
+     *
+     * @param preferredSize the terminal the wash should fill at open
+     */
     public DecoGradient(TerminalSize preferredSize) {
         onResize(preferredSize);
     }

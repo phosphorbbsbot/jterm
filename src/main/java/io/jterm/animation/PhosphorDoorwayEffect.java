@@ -85,15 +85,31 @@ public class PhosphorDoorwayEffect implements AnimatedBackground {
     /** The sweep highlight warm cream. */
     public static final RgbColor SWEEP_CREAM = new RgbColor(255, 249, 196);
 
-    /** Intro stages, in play order. */
-    public enum Stage { BLACK, BLOOM, LOGO, HOLD }
+    /**
+     * Intro stages, in play order.
+     */
+    public enum Stage {
+        /** Solid black lead-in before the bloom. */
+        BLACK,
+        /** The doorway blooms open toward the logo. */
+        BLOOM,
+        /** The PHOSPHOR wordmark assembles. */
+        LOGO,
+        /** The completed mark holds on screen. */
+        HOLD
+    }
 
     // ── Logo art: authored 5-column, 8-bitmap-row letter shapes ───────
 
+    /** The wordmark, one character per letter bitmap. */
     private static final String WORD = "PHOSPHOR";
+    /** Grid columns per authored letter bitmap (gap column excluded). */
     private static final int LETTER_WIDTH = 5;
+    /** Authored bitmap rows per letter (halved into screen cell rows). */
     private static final int LETTER_SUB_ROWS = 8;
+    /** Total wordmark grid width across all letters and inter-letter gaps. */
     private static final int LOGO_COLUMNS = WORD.length() * (LETTER_WIDTH + 1) - 1; // 47
+    /** Screen cell rows the half-paired letter bitmaps occupy. */
     private static final int LOGO_CELL_ROWS = LETTER_SUB_ROWS / 2;                  // 4
 
     private static final int[][] LETTER_P = {
@@ -173,17 +189,29 @@ public class PhosphorDoorwayEffect implements AnimatedBackground {
         return Stage.HOLD;
     }
 
-    /** @return the stage of the last painted frame. */
+    /**
+     * Returns the stage of the last painted frame.
+     *
+     * @return the stage of the last painted frame
+     */
     Stage stage() {
         return lastStage;
     }
 
-    /** @return the next logic tick to paint (the render counter). */
+    /**
+     * Returns the render counter.
+     *
+     * @return the next logic tick to paint (the render counter)
+     */
     public int tickCount() {
         return tick;
     }
 
-    /** @return true when the play has reached the total (the door may exit). */
+    /**
+     * Returns whether the play has finished.
+     *
+     * @return true when the play has reached the total (the door may exit)
+     */
     public boolean isFinished() {
         return tick >= TOTAL_TICKS;
     }
@@ -199,7 +227,11 @@ public class PhosphorDoorwayEffect implements AnimatedBackground {
         this.ticksPerRender = Math.max(1, ticksPerRender);
     }
 
-    /** @return how many logic ticks every render advances. */
+    /**
+     * Returns the render scaling.
+     *
+     * @return how many logic ticks every render advances
+     */
     public int getTicksPerRender() {
         return ticksPerRender;
     }

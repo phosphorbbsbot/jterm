@@ -143,22 +143,38 @@ public final class AnsiCodes {
         return RESET_BYTES;
     }
 
-    /** Synchronized-output BSU bytes (built once; read-only). */
+    /**
+     * Synchronized-output BSU bytes (built once; read-only).
+     *
+     * @return the BEGIN synchronized-update escape bytes
+     */
     public static byte[] beginSyncUpdate() {
         return BEGIN_SYNC_BYTES;
     }
 
-    /** Synchronized-output ESU bytes (built once; read-only). */
+    /**
+     * Synchronized-output ESU bytes (built once; read-only).
+     *
+     * @return the END synchronized-update escape bytes
+     */
     public static byte[] endSyncUpdate() {
         return END_SYNC_BYTES;
     }
 
-    /** Disable-auto-wrap bytes (built once; read-only). */
+    /**
+     * Disable-auto-wrap bytes (built once; read-only).
+     *
+     * @return the DECAWM-off escape bytes
+     */
     public static byte[] disableAutowrap() {
         return DISABLE_AUTOWRAP_BYTES;
     }
 
-    /** Enable-auto-wrap bytes (built once; read-only). */
+    /**
+     * Enable-auto-wrap bytes (built once; read-only).
+     *
+     * @return the DECAWM-on escape bytes
+     */
     public static byte[] enableAutowrap() {
         return ENABLE_AUTOWRAP_BYTES;
     }

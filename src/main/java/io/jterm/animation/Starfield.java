@@ -69,7 +69,10 @@ public class Starfield implements AnimatedBackground {
         this(new Random().nextLong());
     }
 
-    /** Constructs the ambient from a pinned seed (deterministic scatter). */
+    /** Constructs the ambient from a pinned seed (deterministic scatter).
+     *
+     * @param seed the random seed (same seed → same scatter pattern)
+     */
     public Starfield(long seed) {
         this.seed = seed;
     }

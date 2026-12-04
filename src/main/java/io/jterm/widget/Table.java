@@ -1,10 +1,13 @@
 package io.jterm.widget;
 
+import io.jterm.animation.AnimationTimer;
 import io.jterm.core.TerminalPosition;
 import io.jterm.core.TerminalSize;
 import io.jterm.core.input.KeyType;
 import io.jterm.graphics.TextGraphics;
 import io.jterm.style.AnsiColor;
+import io.jterm.style.Color;
+import io.jterm.style.RgbColor;
 import io.jterm.style.SGR;
 import io.jterm.style.TextCell;
 import io.jterm.style.ThemeManager;
@@ -18,7 +21,13 @@ import io.jterm.widget.model.TableModelListener;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 
 /** Column/row table with headers and scrolling. */
 public class Table extends AbstractComponent implements TableModelListener {
@@ -142,6 +151,123 @@ public class Table extends AbstractComponent implements TableModelListener {
         return model;
     }
 
+    // ─── Update highlight (Joe, 2026-12-04) ─────────────────────────────────
+    // "when an entry gets updated that its shown as a bright font for a second
+    // or so and then after that it goes back to the regular attributes" — a
+    // market-data table opts in via setUpdateHighlightMillis; 0 (the default)
+    // means no highlighting, so every existing table renders unchanged.
+
+    /** Cells recently updated by CELLS_CHANGED / ROWS_CHANGED events: cellKey(row, col) → wall-clock stamp. */
+    private final ConcurrentHashMap<Long, Long> recentUpdates = new ConcurrentHashMap<>();
+
+    /** How long a freshly updated cell flashes, in milliseconds. 0 = off (default). */
+    private volatile long updateHighlightMillis = 0;
+
+    /** Injectable clock for TTL tests; production reads wall-clock. */
+    private LongSupplier clock = System::currentTimeMillis;
+
+    /** Repaint driver while any stamp is pending, so the revert happens ON SCREEN, not just on the next repaint. */
+    private AnimationTimer expiryTimer;
+
+    /**
+     * Sets how long freshly updated cells flash, in milliseconds.
+     * {@code 0} disables the highlight entirely (the default); a negative
+     * window is a caller bug and throws.
+     *
+     * @param millis highlight window in milliseconds, 0 to disable
+     */
+    public void setUpdateHighlightMillis(long millis) {
+        if (millis < 0) {
+            throw new IllegalArgumentException("updateHighlightMillis must be >= 0 (0 = off)");
+        }
+        this.updateHighlightMillis = millis;
+        sweepExpired();
+    }
+
+    /** Returns the current highlight window in milliseconds (0 = off). */
+    public long getUpdateHighlightMillis() {
+        return updateHighlightMillis;
+    }
+
+    /** Test hook: replaces the wall clock (TTL determinism). Not part of the public API. */
+    void setClockForTesting(LongSupplier clock) {
+        this.clock = Objects.requireNonNull(clock);
+    }
+
+    /** Test hook: whether the expiry repaint timer is currently armed. */
+    boolean expiryTimerRunningForTesting() {
+        return expiryTimer != null && expiryTimer.isRunning();
+    }
+
+    /** Test hook: runs one expiry sweep synchronously. */
+    void sweepExpiryForTesting() {
+        sweepExpired();
+    }
+
+    private static long cellKey(int row, int col) {
+        return ((long) row << 32) | (col & 0xFFFFFFFFL);
+    }
+
+    /** Stamps the event's cells as freshly updated (opt-in only). */
+    private void stampRecentUpdates(TableModelEvent e) {
+        long window = updateHighlightMillis;
+        if (window <= 0 || model == null) {
+            return;
+        }
+        long now = clock.getAsLong();
+        int columnCount = model.getColumnCount();
+        // The event carries ONE column (negative = all columns) — stamp exactly
+        // what changed, never a sweep from column 0 (that would flash the whole
+        // row and read as a row-scoped update).
+        int fromCol = e.column() >= 0 ? e.column() : 0;
+        int toCol = e.column() >= 0 ? e.column() : columnCount - 1;
+        for (int r = Math.max(0, e.firstRow()); r <= e.lastRow() && r < model.getRowCount(); r++) {
+            for (int c = fromCol; c <= toCol && c < columnCount; c++) {
+                if (c >= 0) {
+                    recentUpdates.put(cellKey(r, c), now);
+                }
+            }
+        }
+        ensureExpiryTimerArmed();
+    }
+
+    /**
+     * Retires expired stamps and repaints. Runs on the expiry timer thread
+     * AND inline from setUpdateHighlightMillis/tableChanged — the CHM keeps
+     * the concurrent sweeps safe.
+     */
+    private void sweepExpired() {
+        long window = updateHighlightMillis;
+        if (window <= 0) {
+            if (!recentUpdates.isEmpty()) {
+                recentUpdates.clear();
+            }
+        } else {
+            long now = clock.getAsLong();
+            recentUpdates.entrySet().removeIf(entry -> now - entry.getValue() >= window);
+        }
+        invalidate();
+        if (recentUpdates.isEmpty()) {
+            stopExpiryTimer();
+        }
+    }
+
+    private void ensureExpiryTimerArmed() {
+        if (recentUpdates.isEmpty() || (expiryTimer != null && expiryTimer.isRunning())) {
+            return;
+        }
+        // 10fps sweep: cheap while pending (buffer diffing makes repainting an
+        // unchanged cell free), and it retires itself as soon as none remain.
+        expiryTimer = new AnimationTimer(10, this::sweepExpired);
+        expiryTimer.start();
+    }
+
+    private void stopExpiryTimer() {
+        if (expiryTimer != null) {
+            expiryTimer.stop();
+        }
+    }
+
     /** {@inheritDoc} — selection anchors to its content; clamps on model changes. */
     @Override
     public void tableChanged(TableModelEvent e) {
@@ -175,6 +301,16 @@ public class Table extends AbstractComponent implements TableModelListener {
             } else if (selectedRow >= e.firstRow() && selectedRow < oldCount) {
                 selectedRow = e.firstRow();
             }
+        }
+        // Update-highlight stamping (Joe, 2026-12-04): content changes flash the
+        // touched cells; structure changes re-anchor row indices, so a stamp
+        // keyed to a stale index would flash the WRONG content — the same
+        // anchoring discipline as the selection block above. Drop stamps whole.
+        if (e.type() == TableModelEventType.CELLS_CHANGED || e.type() == TableModelEventType.ROWS_CHANGED) {
+            stampRecentUpdates(e);
+        } else if (!recentUpdates.isEmpty()) {
+            recentUpdates.clear();
+            stopExpiryTimer();
         }
         // Clamp selection to the valid range after any structural change
         // (e.g. removals or a clear() that shrank the table).
@@ -282,7 +418,7 @@ public class Table extends AbstractComponent implements TableModelListener {
         for (int i = 0; i < columnCount; i++) {
             headerCells.add(model.getColumnName(i));
         }
-        drawRow(graphics, y++, headerCells, new TextCell(' ', theme.headerFg(), theme.headerBg(), SGR.BOLD), true);
+        drawRow(graphics, y++, headerCells, new TextCell(' ', theme.headerFg(), theme.headerBg(), SGR.BOLD), true, null);
         // Rows
         int rowCount = model == null ? 0 : model.getRowCount();
         for (int i = scrollOffset; i < rowCount && y < size.rows(); i++) {
@@ -306,7 +442,7 @@ public class Table extends AbstractComponent implements TableModelListener {
             for (int c = 0; c < columnCount; c++) {
                 rowCells.add(model.getValueAt(i, c));
             }
-            drawRow(graphics, y++, rowCells, style, false);
+            drawRow(graphics, y++, rowCells, style, false, freshCellOverrides(i, style));
         }
         // Clear remaining rows
         while (y < size.rows()) {
@@ -652,7 +788,8 @@ public class Table extends AbstractComponent implements TableModelListener {
         invalidate();
     }
 
-    private void drawRow(TextGraphics graphics, int y, List<String> cells, TextCell style, boolean isHeader) {
+    private void drawRow(TextGraphics graphics, int y, List<String> cells, TextCell style, boolean isHeader,
+                         Map<Integer, TextCell> cellOverrides) {
         int x = 0;
         int columnCount = model == null ? 0 : model.getColumnCount();
         for (int i = 0; i < columnCount; i++) {
@@ -660,17 +797,22 @@ public class Table extends AbstractComponent implements TableModelListener {
             String truncated = TerminalTextUtils.truncate(text, columnWidths[i]);
             int textWidth = TerminalTextUtils.getTrueWidth(truncated);
             Alignment alignment = getColumnAlignment(i);
+            // Per-cell update flash (Joe, 2026-12-04): a freshly updated column
+            // draws in its flashed style (text AND its padding, so the flash
+            // covers the whole cell); separators keep the row style.
+            TextCell cellStyle = cellOverrides == null ? style
+                    : cellOverrides.getOrDefault(i, style);
             if (alignment == Alignment.RIGHT) {
                 int pad = columnWidths[i] - textWidth;
                 if (pad > 0) {
-                    graphics.fillRectangle(x, y, pad, 1, style);
+                    graphics.fillRectangle(x, y, pad, 1, cellStyle);
                 }
-                graphics.drawString(x + pad, y, truncated, style);
+                graphics.drawString(x + pad, y, truncated, cellStyle);
             } else {
-                graphics.drawString(x, y, truncated, style);
+                graphics.drawString(x, y, truncated, cellStyle);
                 int pad = columnWidths[i] - textWidth;
                 if (pad > 0) {
-                    graphics.fillRectangle(x + textWidth, y, pad, 1, style);
+                    graphics.fillRectangle(x + textWidth, y, pad, 1, cellStyle);
                 }
             }
             x += columnWidths[i];
@@ -679,6 +821,80 @@ public class Table extends AbstractComponent implements TableModelListener {
                 x += TerminalTextUtils.getTrueWidth(columnSeparatorChar);
             }
         }
+    }
+
+    /**
+     * Per-cell flash overrides for one row: columns with a fresh update stamp
+     * (outside their window = lazily expired and dropped) map to the flashed
+     * style. Returns null when nothing is pending — the common case pays
+     * nothing but a volatile read.
+     */
+    private Map<Integer, TextCell> freshCellOverrides(int row, TextCell style) {
+        long window = updateHighlightMillis;
+        if (window <= 0 || recentUpdates.isEmpty()) {
+            return null;
+        }
+        Map<Integer, TextCell> overrides = null;
+        long now = clock.getAsLong();
+        int columnCount = model == null ? 0 : model.getColumnCount();
+        for (int c = 0; c < columnCount; c++) {
+            Long stamp = recentUpdates.get(cellKey(row, c));
+            if (stamp == null) {
+                continue;
+            }
+            if (now - stamp >= window) {
+                recentUpdates.remove(cellKey(row, c)); // lazy expiry (covers a stopped timer)
+                continue;
+            }
+            if (overrides == null) {
+                overrides = new HashMap<>();
+            }
+            overrides.put(c, flashedCell(style));
+        }
+        return overrides;
+    }
+
+    /**
+     * The flashed variant of a resolved cell style: brightened foreground +
+     * BOLD, WITH the original background and modifiers intact — a flash rides
+     * ON TOP of the resolved style (SUN/NE shape), so a selected/provider
+     * row keeps its identity while flashing.
+     */
+    private static TextCell flashedCell(TextCell style) {
+        EnumSet<SGR> mods = style.modifiers().isEmpty()
+                ? EnumSet.of(SGR.BOLD)
+                : EnumSet.copyOf(style.modifiers());
+        mods.add(SGR.BOLD);
+        return new TextCell(' ', brighten(style.fg()), style.bg(), mods.toArray(new SGR[0]));
+    }
+
+    /**
+     * Returns the bright variant of a foreground color for update emphasis
+     * (Joe 2026-12-04, same mapping as {@link MenuPanel}'s brighten — ANSI
+     * colors to their BRIGHT_* variants, DEFAULT and already-bright pass
+     * through unchanged, RGB scales each channel toward 255 by ×1.4 clamped).
+     */
+    private static Color brighten(Color c) {
+        if (c instanceof AnsiColor a) {
+            return switch (a) {
+                case BLACK -> AnsiColor.BRIGHT_BLACK;
+                case RED -> AnsiColor.BRIGHT_RED;
+                case GREEN -> AnsiColor.BRIGHT_GREEN;
+                case YELLOW -> AnsiColor.BRIGHT_YELLOW;
+                case BLUE -> AnsiColor.BRIGHT_BLUE;
+                case MAGENTA -> AnsiColor.BRIGHT_MAGENTA;
+                case CYAN -> AnsiColor.BRIGHT_CYAN;
+                case WHITE -> AnsiColor.BRIGHT_WHITE;
+                default -> a; // DEFAULT and BRIGHT_* pass through unchanged
+            };
+        }
+        if (c instanceof RgbColor rgb) {
+            return new RgbColor(
+                    (int) Math.min(255, Math.round(rgb.r() * 1.4)),
+                    (int) Math.min(255, Math.round(rgb.g() * 1.4)),
+                    (int) Math.min(255, Math.round(rgb.b() * 1.4)));
+        }
+        return c;
     }
 
     /**

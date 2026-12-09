@@ -8,6 +8,7 @@ import io.jterm.style.TextCell;
 import io.jterm.style.ThemeManager;
 import io.jterm.core.TerminalPosition;
 import io.jterm.core.TerminalSize;
+import io.jterm.widget.model.AbstractTableModel;
 import io.jterm.widget.model.DefaultTableModel;
 import org.junit.jupiter.api.Test;
 
@@ -35,6 +36,10 @@ import static org.junit.jupiter.api.Assertions.*;
  *       TOP of the resolved style, never replaces it).</li>
  *   <li>structure clears: row insert/remove re-anchor row indices, so stamps
  *       never leak onto the wrong content.</li>
+ *   <li>re-emission identity (Joe, 2026-12-09): a lazy row-level re-emit must
+ *       not restart a flash it did not create — first stamp in a window wins;
+ *       unstamped siblings stamp fresh; a cell outside its window stamps a
+ *       full fresh window on a genuine re-change.</li>
  * </ul>
  */
 class TableUpdateHighlightTest {
@@ -69,6 +74,60 @@ class TableUpdateHighlightTest {
 
     private static boolean anyBold(ScreenBuffer buf, int modelRow, int cols) {
         return !flashedCells(buf, modelRow, cols).isEmpty();
+    }
+
+    /** First x in data row {@code modelRow} whose glyph is a digit — inside the price cell's span. */
+    private static int digitX(ScreenBuffer buf, int modelRow, int cols) {
+        int y = modelRow + 1;
+        for (int x = 0; x < cols; x++) {
+            if (Character.isDigit(buf.getCell(x, y).character().charAt(0))) {
+                return x;
+            }
+        }
+        throw new AssertionError("no digit glyph in data row " + modelRow);
+    }
+
+    /**
+     * Two-col model that emits its own events: {@link #setCell} fires a
+     * column-scoped CELLS_CHANGED (the "genuine change" shape),
+     * {@link #updateRow} fires the lazy row-level ROWS_CHANGED re-emit
+     * (column = -1, the common quote-model shape).
+     */
+    private static final class LazyRowModel extends AbstractTableModel {
+        private final String[][] rows;
+
+        LazyRowModel(String[][] rows) {
+            this.rows = rows;
+        }
+
+        void setCell(int row, int col, String value) {
+            rows[row][col] = value;
+            fireCellsChanged(row, row, col);
+        }
+
+        void updateRow(int row) {
+            fireRowsChanged(row, row);
+        }
+
+        @Override
+        public int getRowCount() {
+            return rows.length;
+        }
+
+        @Override
+        public int getColumnCount() {
+            return 2;
+        }
+
+        @Override
+        public String getColumnName(int col) {
+            return col == 0 ? "Ticker" : "Price";
+        }
+
+        @Override
+        public String getValueAt(int row, int col) {
+            return rows[row][col];
+        }
     }
 
     @Test
@@ -307,5 +366,97 @@ class TableUpdateHighlightTest {
         assertFalse(table.expiryTimerRunningForTesting(), "expired sweep retires the timer");
         clock[0] = 1_700L;
         assertFalse(anyBold(draw(table, 20, 5), 0, 20), "swept cell renders plain");
+    }
+
+    @Test
+    void lazyRowReEmitKeepsTheOriginalStamp_stampsFreshSiblings() {
+        // (a) the sibling-restart law (Joe, 2026-12-09): quote models emit a
+        // LAZY row-level event (ROWS_CHANGED, column = -1) whenever any cell
+        // changed; stamping with plain put() would overwrite every stamp in
+        // the span — restarting every active flash in the row on each emit.
+        var model = new LazyRowModel(new String[][]{{"AAPL", "100.00"}, {"MSFT", "200.00"}});
+        var table = new Table(model);
+        table.setUpdateHighlightMillis(1_000);
+        var clock = new long[]{1_000L};
+        table.setClockForTesting(() -> clock[0]);
+
+        // A genuine edit emits a column-scoped event stamping exactly ONE cell
+        // (cA = price): the flash's anchor is t0.
+        model.setCell(0, 1, "104.50");
+        assertEquals(Long.valueOf(1_000L), table.updateStampForTesting(0, 1),
+            "sanity: the edit stamped the price cell at t0");
+
+        clock[0] = 1_333L;  // ~window/3 into cA's flash
+        model.updateRow(0); // lazy ROWS_CHANGED re-emit covering cA + its siblings
+
+        assertEquals(Long.valueOf(1_000L), table.updateStampForTesting(0, 1),
+            "the re-emit must NOT restart a flash it did not create (first stamp in a window wins)");
+        assertEquals(Long.valueOf(1_333L), table.updateStampForTesting(0, 0),
+            "the unstamped sibling (ticker) stamps fresh at the re-emit");
+
+        // Render: both cells flash — the price on its ORIGINAL anchor, the
+        // sibling on its fresh one.
+        var buf = draw(table, 20, 5);
+        var flashed = flashedCells(buf, 0, 20);
+        assertTrue(flashed.stream().anyMatch(xy -> xy[0] == 0), "the sibling flashes on its fresh stamp");
+        assertTrue(flashed.stream().anyMatch(xy -> xy[0] == digitX(buf, 0, 20)),
+            "the first-stamped cell still flashes (its window did not restart)");
+
+        // The price cell expires at its ORIGINAL t0 + window — despite the
+        // 1_333 re-emit — while the sibling's fresh window (stamped 1_333) is
+        // still running.
+        clock[0] = 2_001L;
+        var lateBuf = draw(table, 20, 5);
+        var lateFlashed = flashedCells(lateBuf, 0, 20);
+        assertFalse(lateFlashed.stream().anyMatch(xy -> xy[0] == digitX(lateBuf, 0, 20)),
+            "the first-stamped cell reverted at its original window — no restart");
+        assertTrue(lateFlashed.stream().anyMatch(xy -> xy[0] == 0),
+            "the sibling's fresh window (stamped 1_333) is still running");
+    }
+
+    @Test
+    void pastWindowReChangeStampsAFreshFullWindow() {
+        // (b) expiry and the genuine re-change both hold: once a stamp retires
+        // with the window, the same cell re-stamps for a fresh full window —
+        // the first-stamp-wins law pins ACTIVE windows, never dead anchors.
+        var model = new LazyRowModel(new String[][]{{"AAPL", "100.00"}});
+        var table = new Table(model);
+        table.setUpdateHighlightMillis(1_000);
+        var clock = new long[]{1_000L};
+        table.setClockForTesting(() -> clock[0]);
+        table.setBounds(TerminalPosition.TOP_LEFT, new TerminalSize(20, 4));
+
+        model.setCell(0, 1, "104.50");
+        clock[0] = 2_001L; // far past the window
+        table.sweepExpiryForTesting();
+        assertNull(table.updateStampForTesting(0, 1), "the sweep retires the expired stamp");
+
+        clock[0] = 2_500L;
+        model.setCell(0, 1, "105.75"); // genuine re-change after expiry
+        assertEquals(Long.valueOf(2_500L), table.updateStampForTesting(0, 1),
+            "a cell OUTSIDE its window stamps fresh for a full window");
+        assertTrue(anyBold(draw(table, 20, 4), 0, 20), "the re-changed cell flashes again");
+    }
+
+    @Test
+    void fullRowEventStampsTheEntireRowSpan() {
+        // (c) unchanged legacy law, pinned: a full-row event (column = -1) on
+        // cells with no prior stamp stamps the ENTIRE row span fresh.
+        var model = new LazyRowModel(new String[][]{{"AAPL", "100.00"}});
+        var table = new Table(model);
+        table.setUpdateHighlightMillis(1_000);
+        var clock = new long[]{1_000L};
+        table.setClockForTesting(() -> clock[0]);
+        table.setBounds(TerminalPosition.TOP_LEFT, new TerminalSize(20, 4));
+
+        model.updateRow(0); // the only stamp source: a lazy full-row event
+
+        assertEquals(Long.valueOf(1_000L), table.updateStampForTesting(0, 0), "column 0 of the span stamps");
+        assertEquals(Long.valueOf(1_000L), table.updateStampForTesting(0, 1), "column 1 of the span stamps");
+        var buf = draw(table, 20, 4);
+        var flashed = flashedCells(buf, 0, 20);
+        assertTrue(flashed.stream().anyMatch(xy -> xy[0] == 0), "the ticker region renders as flashed");
+        assertTrue(flashed.stream().anyMatch(xy -> xy[0] == digitX(buf, 0, 20)),
+            "the price region renders as flashed");
     }
 }

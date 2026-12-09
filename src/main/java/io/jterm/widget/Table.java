@@ -211,6 +211,11 @@ public class Table extends AbstractComponent implements TableModelListener {
         sweepExpired();
     }
 
+    /** Test hook: the raw stamp time for a cell, or {@code null} when no stamp exists. Not part of the public API. */
+    Long updateStampForTesting(int row, int col) {
+        return recentUpdates.get(cellKey(row, col));
+    }
+
     private static long cellKey(int row, int col) {
         return ((long) row << 32) | (col & 0xFFFFFFFFL);
     }
@@ -226,12 +231,22 @@ public class Table extends AbstractComponent implements TableModelListener {
         // The event carries ONE column (negative = all columns) — stamp exactly
         // what changed, never a sweep from column 0 (that would flash the whole
         // row and read as a row-scoped update).
+        //
+        // FIRST STAMP IN A WINDOW WINS (putIfAbsent, Joe, 2026-12-09): a
+        // re-emitted — possibly LAZY row-level ROWS_CHANGED covering the whole
+        // span (the common quote-model shape) — event must not restart a flash
+        // it did not create; put() would reset every active stamp's creation
+        // time in the span on each emit, pinwheeling the whole row. A genuinely
+        // re-changed cell re-flashes once its current window expires (accept
+        // the cosmetic single-window cap; distinguishing a real change from a
+        // lazy re-emit is the MODEL's job — models wanting per-change
+        // re-flash emit column-scoped CELLS_CHANGED, as setValueAt does).
         int fromCol = e.column() >= 0 ? e.column() : 0;
         int toCol = e.column() >= 0 ? e.column() : columnCount - 1;
         for (int r = Math.max(0, e.firstRow()); r <= e.lastRow() && r < model.getRowCount(); r++) {
             for (int c = fromCol; c <= toCol && c < columnCount; c++) {
                 if (c >= 0) {
-                    recentUpdates.put(cellKey(r, c), now);
+                    recentUpdates.putIfAbsent(cellKey(r, c), now);
                 }
             }
         }

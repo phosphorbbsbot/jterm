@@ -227,6 +227,32 @@ exactly as today; `TableUpdateHighlightTest` + `TableFlashConfigTest` +
 `TableFlashStampingTest` all stay green.
 
 ### Card 4 — flash-demo: TableFlashCustomDemo (Joe's "see it in action")
+Dispatcher facts after cards 1–3 landed @ 89f55b2: ALL knobs are live — decay
+ladders, directional base (BRIGHT_GREEN/BRIGHT_RED only under directionAware +
+UP/DOWN), Scope.ROW, per-column window/decay/directionAware/onlyIfChanged/minGap/
+forcedStyle (column beats global; glyphs stay global-flag), dial precedence
+resolver > forced(column else global) > built-in ladder, real phaseFraction to
+resolver. TDD carve-out for this card ONLY: extract the demo's preset-cycling and
+config-building into package-private static logic and law-test THAT in a NEW
+`src/test/java/io/jterm/demo/TableFlashCustomDemoTest.java` (RED-first; compile-fail
+= RED for new symbols) — the render loop itself is headless and is verified by the
+smoke run instead of unit tests. File allowlist: NEW
+`src/main/java/io/jterm/demo/TableFlashCustomDemo.java` + NEW
+`src/test/java/io/jterm/demo/TableFlashCustomDemoTest.java` (+ reading
+TableFlashDemo.java as the render-law reference). Gate:
+`mvn test -Dtest='TableFlashCustomDemoTest,TableFlashPresentationTest,TableFlashStampingTest,TableFlashConfigTest,TableUpdateHighlightTest'`
++ whole-tree test-compile. The per-column C preset cycles UNIFORM → BID/ASK 500ms +
+LAST 2500ms → CLEAR ALL columns (`clearColumnFlash` — a 0 window cannot exist, the
+validation law forbids it). Keys: S style modes (built-in → forced yellow-bg →
+resolver-with-phase-pulse), D toggles directionAware (auto-enables glyphs), G
+toggles glyphs, F decay HARD→FADE→AFTERGLOW, R scope CELL/ROW, O onlyIfChanged, L
+min-gap 0/500/1000ms, C per-column presets, +/-/0 window ±250ms / off-on
+(`0` = `setUpdateHighlight(null)`, '+' restores the last preset), Ctrl+P/N move, Q
+quit; status line lists them all. Smoke: spawn under a pty for ~4s, capture bytes;
+pyte is on this machine (348b6ca used it — check `python3 -c "import pyte"`, else
+raw-scan captured bytes for the 10 ticker strings + SGR-bold escape prefixes);
+assert ≥1 frame shows all tickers + bold flash cells; then QUIT cleanly.
+
 Files: NEW `io/jterm/demo/TableFlashCustomDemo.java` ONLY (copy TableFlashDemo's
 direct-screen render law: ScreenBuffer copy path, 20fps, blocking key read, table
 first-refusal; NO window machinery). Market table (reuse the 10-ticker shape) ticking

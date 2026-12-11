@@ -163,8 +163,15 @@ public class Table extends AbstractComponent implements TableModelListener {
     /** Cells recently updated by CELLS_CHANGED / ROWS_CHANGED events: cellKey(row, col) → wall-clock stamp. */
     private final ConcurrentHashMap<Long, Long> recentUpdates = new ConcurrentHashMap<>();
 
-    /** How long a freshly updated cell flashes, in milliseconds. 0 = off (default). */
-    private volatile long updateHighlightMillis = 0;
+    /** Per-column flash overrides: column index → override (consulted by stamping/draw). */
+    private final ConcurrentHashMap<Integer, TableFlashConfig.ColumnFlash> columnFlashes =
+            new ConcurrentHashMap<>();
+
+    /** The installed flash customization, or null when the instance's flash state is legacy-only/off. */
+    private volatile TableFlashConfig flashConfig;
+
+    /** Legacy opt-in window (see {@link #setUpdateHighlightMillis(long)}); positive = flash without a config. */
+    private volatile long legacyUpdateHighlightMillis = 0;
 
     /** Injectable clock for TTL tests; production reads wall-clock. */
     private LongSupplier clock = System::currentTimeMillis;
@@ -177,23 +184,146 @@ public class Table extends AbstractComponent implements TableModelListener {
      * {@code 0} disables the highlight entirely (the default); a negative
      * window is a caller bug and throws.
      *
+     * <p>This is the LEGACY opt-in: it REPLACES any config installed via
+     * {@link #setUpdateHighlight(TableFlashConfig)} (and vice versa) — each
+     * installer fully defines the instance's flash state. A positive window
+     * behaves exactly as before: no custom styles, every emitted change
+     * stamps, cell scope. "Off" ({@code 0}) means the INSTANCE is off; the
+     * static theme default (see {@link #setDefaultFlash(TableFlashConfig)})
+     * still applies in that state.
+     *
      * @param millis highlight window in milliseconds, 0 to disable
      */
     public void setUpdateHighlightMillis(long millis) {
         if (millis < 0) {
             throw new IllegalArgumentException("updateHighlightMillis must be >= 0 (0 = off)");
         }
-        this.updateHighlightMillis = millis;
+        this.legacyUpdateHighlightMillis = millis;
+        this.flashConfig = null;
         sweepExpired();
     }
 
     /**
-     * Returns the current highlight window in milliseconds.
+     * Returns the EFFECTIVE highlight window in milliseconds: the flash
+     * config's window when one is installed, else the legacy window set via
+     * {@link #setUpdateHighlightMillis(long)} when positive, else the static
+     * theme default's window (once configured), else 0 (off).
      *
-     * @return the highlight window in milliseconds (0 = off)
+     * @return the effective highlight window in milliseconds (0 = off)
      */
     public long getUpdateHighlightMillis() {
-        return updateHighlightMillis;
+        return effectiveWindowMillis();
+    }
+
+    /**
+     * Installs the flash customization (or clears it with {@code null}).
+     * REPLACES the legacy {@link #setUpdateHighlightMillis(long)} window —
+     * no stale legacy window resurrects itself when the config is later
+     * cleared.
+     *
+     * <p>{@code null} does NOT mean "nothing flashes ever": it means the
+     * INSTANCE is off, and the static theme default still applies in that
+     * state.
+     *
+     * @param cfg the flash customization, or {@code null} to turn the
+     *            instance's flash off
+     */
+    public void setUpdateHighlight(TableFlashConfig cfg) {
+        this.flashConfig = cfg;
+        this.legacyUpdateHighlightMillis = 0;
+        sweepExpired();
+    }
+
+    /**
+     * Returns the instance's current flash customization.
+     *
+     * @return the config installed via {@link #setUpdateHighlight(TableFlashConfig)};
+     *         after a legacy {@code setUpdateHighlightMillis(n > 0)} the
+     *         legacy window mapped into the config shape (HARD, CELL,
+     *         stamp-always, no rate limit); or {@code null} when the instance
+     *         is off. The static theme default is never reported here — an
+     *         off instance has no config of its own.
+     */
+    public TableFlashConfig getUpdateHighlight() {
+        TableFlashConfig c = flashConfig;
+        if (c != null) {
+            return c;
+        }
+        long legacy = legacyUpdateHighlightMillis;
+        return legacy > 0
+                ? new TableFlashConfig.Builder().windowMillis(legacy).build()
+                : null;
+    }
+
+    /**
+     * Sets a per-column flash override (e.g. bid/ask fast, last slow).
+     * Unset fields of the override fall back to the table's global config at
+     * stamp/draw time. Out-of-bounds columns are silently ignored (the
+     * constraint-API law); {@code null} clears the column's override.
+     *
+     * @param col the column index (0-based)
+     * @param cf  the per-column override, or {@code null} to clear it
+     */
+    public void setColumnFlash(int col, TableFlashConfig.ColumnFlash cf) {
+        int columnCount = model == null ? 0 : model.getColumnCount();
+        if (col < 0 || col >= columnCount) {
+            return; // silently ignore out-of-bounds (constraint-API law)
+        }
+        if (cf == null) {
+            columnFlashes.remove(col);
+        } else {
+            columnFlashes.put(col, cf);
+        }
+        invalidate();
+    }
+
+    /**
+     * Clears a column's flash override. Absent or out-of-bounds columns are
+     * silently ignored.
+     *
+     * @param col the column index (0-based)
+     */
+    public void clearColumnFlash(int col) {
+        if (columnFlashes.remove(col) != null) {
+            invalidate();
+        }
+    }
+
+    /** Effective flash window: the config's, else the legacy window, else the static default's, else 0. */
+    private long effectiveWindowMillis() {
+        TableFlashConfig c = flashConfig;
+        if (c != null) {
+            return c.windowMillis();
+        }
+        long legacy = legacyUpdateHighlightMillis;
+        if (legacy > 0) {
+            return legacy;
+        }
+        TableFlashConfig d = defaultFlash;
+        return d != null ? d.windowMillis() : 0;
+    }
+
+    // ─── Static theme default (Joe, 2026-12-11) ──────────────────────────────
+    // Theme is a 12-component record — DO NOT add components (constructor
+    // churn across 10 built-in themes). The theme-default flash therefore
+    // rides on a static here, NOT inside Theme: tables whose instance state
+    // is fully off (config null, legacy window 0) consult it. An instance
+    // config or a positive legacy window ALWAYS wins over the default.
+
+    /** Process-wide flash default for tables whose instance state is fully off. */
+    private static volatile TableFlashConfig defaultFlash;
+
+    /**
+     * Sets the process-wide flash default (or clears it with {@code null}).
+     * A table consults the default only when its instance state is fully
+     * off: no config installed AND no positive legacy window set. An
+     * instance config or a positive legacy window always wins over the
+     * default.
+     *
+     * @param cfg the default flash config, or {@code null} to clear
+     */
+    public static void setDefaultFlash(TableFlashConfig cfg) {
+        defaultFlash = cfg;
     }
 
     /** Test hook: replaces the wall clock (TTL determinism). Not part of the public API. */
@@ -222,7 +352,7 @@ public class Table extends AbstractComponent implements TableModelListener {
 
     /** Stamps the event's cells as freshly updated (opt-in only). */
     private void stampRecentUpdates(TableModelEvent e) {
-        long window = updateHighlightMillis;
+        long window = effectiveWindowMillis();
         if (window <= 0 || model == null) {
             return;
         }
@@ -315,7 +445,7 @@ public class Table extends AbstractComponent implements TableModelListener {
      * the concurrent sweeps safe.
      */
     private void sweepExpired() {
-        long window = updateHighlightMillis;
+        long window = effectiveWindowMillis();
         if (window <= 0) {
             if (!recentUpdates.isEmpty()) {
                 recentUpdates.clear();
@@ -916,7 +1046,7 @@ public class Table extends AbstractComponent implements TableModelListener {
      * nothing but a volatile read.
      */
     private Map<Integer, TextCell> freshCellOverrides(int row, TextCell style) {
-        long window = updateHighlightMillis;
+        long window = effectiveWindowMillis();
         if (window <= 0 || recentUpdates.isEmpty()) {
             return null;
         }
@@ -935,9 +1065,59 @@ public class Table extends AbstractComponent implements TableModelListener {
             if (overrides == null) {
                 overrides = new HashMap<>();
             }
-            overrides.put(c, flashedCell(style));
+            // phaseFraction contract: elapsed/window in [0, 1). The >= window
+            // case expired above; a clock rewound below its own stamp clamps
+            // to 0 rather than feeding the resolver a negative phase.
+            double phaseFraction = Math.max(0.0, (double) (now - stamp) / window);
+            overrides.put(c, flashStyle(row, c, style, phaseFraction));
         }
         return overrides;
+    }
+
+    /**
+     * Resolves the flash look for one stamped cell — the style dial
+     * (Joe, 2026-12-11): a resolver result &gt; the forced style &gt; the
+     * built-in ladder. Each configured tier is the WHOLE flash look; the
+     * built-in brighten+bold applies only when no custom tier answers.
+     *
+     * <p>Card 1 scope: the global config decides; per-column overrides and
+     * the FADE/AFTERGLOW ladders ride in Cards 2–3, and direction is inert
+     * (always {@link TableFlashConfig.Direction#NONE} until stamping stores
+     * one).
+     */
+    private TextCell flashStyle(int row, int col, TextCell base, double phaseFraction) {
+        TableFlashConfig cfg = flashStyleSource();
+        if (cfg != null) {
+            TableFlashConfig.FlashStyle resolver = cfg.resolver();
+            if (resolver != null) {
+                TextCell custom = resolver.apply(row, col,
+                        TableFlashConfig.Direction.NONE, base, phaseFraction);
+                if (custom != null) {
+                    return custom;
+                }
+            }
+            TextCell forced = cfg.forcedStyle();
+            if (forced != null) {
+                return forced;
+            }
+        }
+        return flashedCell(base); // built-in HARD (today's look)
+    }
+
+    /**
+     * The config driving the flash LOOK: the instance config, else null
+     * (built-in ladder) while a positive legacy window is installed — the
+     * legacy look never goes custom — else the static theme default.
+     */
+    private TableFlashConfig flashStyleSource() {
+        TableFlashConfig c = flashConfig;
+        if (c != null) {
+            return c;
+        }
+        if (legacyUpdateHighlightMillis > 0) {
+            return null; // legacy opt-in: the look is always the built-in ladder
+        }
+        return defaultFlash;
     }
 
     /**

@@ -186,7 +186,19 @@ DIRECTIONAL base = BRIGHT_GREEN/BRIGHT_RED fg + BOLD, bg kept), fraction of wind
 window exceeds the global one — prune with the max effective window (config/columns) or
 per-key window checks. Per-column window is also the expiry driver in `freshCellOverrides`.
 
-## Cards (dispatched ONE AT A TIME, dispatcher verifies each before stacking)
+## Cards (dispatched ONE AT A TIME, dispatcher verified each before stacking)
+
+> SPRINT CLOSED 2026-12-11 (dispatcher): all four cards landed and verified —
+> 1 flash-config @ 6b9f4ef (28 laws), 2 flash-stamp @ 0675b53 (21 laws),
+> 3 flash-draw @ 89f55b2 (19 laws; sanctioned amendment = the card-2-scoped
+> neutral-for-both pin), 4 flash-demo @ fe77f84 (25 laws over the extracted
+> preset core; pty smoke = pyte-decoded frames, all 10 tickers + BOLD flash
+> cells + clean Q exit). Whole-repo gate: 3,559/0/0 (baseline 3,466 + 93 new).
+> Card 4 worktree had been cut one commit early (from 89f55b2, missing the
+> plan patch); rebase onto 5b45472 resolved it — final demo commit carried
+> only its two files. Merged feature/table-flash-customization → main
+> fast-forward. Push + v0.1.11 release pending Joseph.
+
 
 ### Card 1 — flash-config: TableFlashConfig + Table entry points + style dial
 Files: NEW `TableFlashConfig.java` (full field set per contract; ColumnFlash nested),

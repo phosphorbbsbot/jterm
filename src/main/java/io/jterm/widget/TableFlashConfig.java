@@ -21,6 +21,26 @@ import io.jterm.style.TextCell;
  * is required and positive. "Off" is expressed by {@code null} (never set a
  * config, or {@link Table#setUpdateHighlight(TableFlashConfig) setUpdateHighlight(null)})
  * — never by a zero window.
+ *
+ * @param windowMillis    flash window in milliseconds (required, > 0)
+ * @param decay           decay shape after the initial flash (default HARD —
+ *                        one un-stepped flash for the whole window)
+ * @param scope           what lights on an update (default CELL — just the
+ *                        touched cells; ROW lights the whole row)
+ * @param directionAware  whether stamp decisions record a value direction
+ *                        (numeric old-vs-new compare) and recolor the flash
+ * @param directionGlyphs whether ▲/▼ prefixes draw on directionally-known
+ *                        flashing cells (requires directionAware)
+ * @param upGlyph         glyph prefix for UP moves (default "▲" + space)
+ * @param downGlyph       glyph prefix for DOWN moves (default "▼" + space)
+ * @param onlyIfChanged   skip stamps when the model text didn't actually
+ *                        change (false = stamp every emitted event, legacy parity)
+ * @param minGapMillis    minimum gap between stamps on one cell (0 = unlimited)
+ * @param forcedStyle    the whole flash look when set — overrides the built-in
+ *                        ladder (resolver wins over forcedStyle)
+ * @param resolver       custom style hook receiving row/col/direction/base/phase;
+ *                        a non-null result IS the flash look, null falls through
+ *                        to forcedStyle, then the built-in ladder
  */
 public record TableFlashConfig(
         long windowMillis,
@@ -101,6 +121,9 @@ public record TableFlashConfig(
      * stamp-always, no rate limit).
      */
     public static final class Builder {
+        /** Constructs a fresh builder — equivalently, use a table's fluent helpers. */
+        public Builder() {}
+
         private long windowMillis = 0;
         private Decay decay = Decay.HARD;
         private Scope scope = Scope.CELL;
@@ -299,6 +322,9 @@ public record TableFlashConfig(
          * meaningful here, so those setters never substitute a default.
          */
         public static final class Builder {
+            /** Constructs a fresh per-column builder; unset stays "use global". */
+            public Builder() {}
+
             private long windowMillis = 0;
             private Decay decay;
             private TextCell forcedStyle;

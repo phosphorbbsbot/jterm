@@ -139,6 +139,11 @@ public class Table extends AbstractComponent implements TableModelListener {
         }
         selectedRow = 0;
         scrollOffset = 0;
+        // A new model is a new content universe: the text mirror and the gap
+        // history die with the old one (the mirror must never drift across a
+        // model swap; stale rate limits must not throttle the new content).
+        textMirror.clear();
+        previousStamps.clear();
         invalidate();
     }
 
@@ -160,8 +165,20 @@ public class Table extends AbstractComponent implements TableModelListener {
     // "I want the highlights to move along with the row adds and deletes");
     // only STRUCTURE_CHANGED drops stamps whole.
 
-    /** Cells recently updated by CELLS_CHANGED / ROWS_CHANGED events: cellKey(row, col) → wall-clock stamp. */
-    private final ConcurrentHashMap<Long, Long> recentUpdates = new ConcurrentHashMap<>();
+    /**
+     * Per-cell flash stamp (Card 2): the window anchor PLUS the Direction
+     * decided at stamp time (numeric compare of the cell's old-vs-new text).
+     */
+    private record Stamp(long creationMillis, TableFlashConfig.Direction direction) {}
+
+    /** Cells recently updated by CELLS_CHANGED / ROWS_CHANGED events: cellKey(row, col) → stamp. */
+    private final ConcurrentHashMap<Long, Stamp> recentUpdates = new ConcurrentHashMap<>();
+
+    /** Previous stamp creation per cell — OUTLIVES expiry: a min-gap config rate-limits against EXPIRED stamps too. */
+    private final ConcurrentHashMap<Long, Long> previousStamps = new ConcurrentHashMap<>();
+
+    /** Last-seen model text per cell: the onlyIfChanged baseline and the direction's old side; updated for EVERY event cell so it never drifts. */
+    private final ConcurrentHashMap<Long, String> textMirror = new ConcurrentHashMap<>();
 
     /** Per-column flash overrides: column index → override (consulted by stamping/draw). */
     private final ConcurrentHashMap<Integer, TableFlashConfig.ColumnFlash> columnFlashes =
@@ -200,6 +217,7 @@ public class Table extends AbstractComponent implements TableModelListener {
         }
         this.legacyUpdateHighlightMillis = millis;
         this.flashConfig = null;
+        seedTextMirrorAtInstall();
         sweepExpired();
     }
 
@@ -231,6 +249,7 @@ public class Table extends AbstractComponent implements TableModelListener {
     public void setUpdateHighlight(TableFlashConfig cfg) {
         this.flashConfig = cfg;
         this.legacyUpdateHighlightMillis = 0;
+        seedTextMirrorAtInstall();
         sweepExpired();
     }
 
@@ -343,7 +362,14 @@ public class Table extends AbstractComponent implements TableModelListener {
 
     /** Test hook: the raw stamp time for a cell, or {@code null} when no stamp exists. Not part of the public API. */
     Long updateStampForTesting(int row, int col) {
-        return recentUpdates.get(cellKey(row, col));
+        Stamp stamp = recentUpdates.get(cellKey(row, col));
+        return stamp == null ? null : stamp.creationMillis();
+    }
+
+    /** Test hook: the direction recorded at stamp time, or {@code null} when no stamp exists. Not part of the public API. */
+    TableFlashConfig.Direction updateDirectionForTesting(int row, int col) {
+        Stamp stamp = recentUpdates.get(cellKey(row, col));
+        return stamp == null ? null : stamp.direction();
     }
 
     private static long cellKey(int row, int col) {
@@ -358,25 +384,180 @@ public class Table extends AbstractComponent implements TableModelListener {
         }
         long now = clock.getAsLong();
         int columnCount = model.getColumnCount();
+        // First stamping pass after any whole-clear seeds the text mirror from
+        // the model: onlyIfChanged and the direction both compare against the
+        // LAST OBSERVED text, and without a baseline the very first lazy
+        // re-emit (old text unknown) would stamp every quiet cell. The seeded
+        // baseline is "the model as it stands", so only real text changes
+        // stamp after that.
+        if (textMirror.isEmpty()) {
+            seedTextMirror();
+        }
+        // Stamp policy — Card 2 resolves the GLOBAL config only (per-column
+        // overrides stay inert until Card 3): a legacy window runs the
+        // stamp-always defaults; a config opts into change-only filtering,
+        // rate limiting and direction capture.
+        TableFlashConfig policy = flashStyleSource();
+        boolean onlyIfChanged = policy != null && policy.onlyIfChanged();
+        long minGap = policy != null ? policy.minGapMillis() : 0;
+        boolean directionAware = policy != null && policy.directionAware();
         // The event carries ONE column (negative = all columns) — stamp exactly
         // what changed, never a sweep from column 0 (that would flash the whole
         // row and read as a row-scoped update).
         //
-        // FIRST STAMP IN A WINDOW WINS (putIfAbsent, Joe, 2026-12-09): a
+        // FIRST STAMP IN A WINDOW WINS (Joe, 2026-12-09, aa9f5c9): a
         // re-emitted — possibly LAZY row-level ROWS_CHANGED covering the whole
         // span (the common quote-model shape) — event must not restart a flash
-        // it did not create; put() would reset every active stamp's creation
-        // time in the span on each emit, pinwheeling the whole row. A genuinely
-        // re-changed cell re-flashes once its current window expires (accept
-        // the cosmetic single-window cap; distinguishing a real change from a
-        // lazy re-emit is the MODEL's job — models wanting per-change
-        // re-flash emit column-scoped CELLS_CHANGED, as setValueAt does).
+        // it did not create; nor flip an active stamp's direction. A genuinely
+        // re-changed cell re-flashes once its current window expires — and a
+        // stamp OUTSIDE its window (absent, or expired-but-present) re-anchors
+        // a FULL fresh window with a freshly evaluated direction (past-window
+        // law; distinguishing a real change from a lazy re-emit is the MODEL's
+        // job — models wanting per-change re-flash emit column-scoped
+        // CELLS_CHANGED, as setValueAt does).
         int fromCol = e.column() >= 0 ? e.column() : 0;
         int toCol = e.column() >= 0 ? e.column() : columnCount - 1;
         for (int r = Math.max(0, e.firstRow()); r <= e.lastRow() && r < model.getRowCount(); r++) {
             for (int c = fromCol; c <= toCol && c < columnCount; c++) {
-                if (c >= 0) {
-                    recentUpdates.putIfAbsent(cellKey(r, c), now);
+                if (c < 0) {
+                    continue;
+                }
+                long key = cellKey(r, c);
+                String newText = safeText(model.getValueAt(r, c));
+                String oldText = textMirror.get(key);
+                Stamp existing = recentUpdates.get(key);
+                boolean attemptStamp = true;
+                if (existing != null && now - existing.creationMillis() < window) {
+                    attemptStamp = false; // first stamp in the window wins: anchor AND direction never refresh
+                } else if (onlyIfChanged && newText.equals(oldText == null ? "" : oldText)) {
+                    attemptStamp = false; // change-only policy: identical text stamps nothing
+                } else if (minGap > 0) {
+                    Long prev = previousStamps.get(key); // the PREVIOUS creation — kept even after expiry
+                    if (prev != null && now - prev < minGap) {
+                        attemptStamp = false; // rate-limited: no stamp, no window move; the mirror still tracks
+                    }
+                }
+                if (attemptStamp) {
+                    // Direction is decided AT STAMP TIME: the mirror's old text
+                    // vs the model's new text (direction-aware configs only;
+                    // legacy and neutral configs store NONE).
+                    TableFlashConfig.Direction direction = directionAware
+                            ? numericDirection(oldText, newText)
+                            : TableFlashConfig.Direction.NONE;
+                    Stamp candidate = new Stamp(now, direction);
+                    // compute() keeps an ACTIVE existing record under
+                    // concurrent emits (first-stamp-wins stays atomic) and
+                    // re-anchors an EXPIRED leftover fresh.
+                    Stamp kept = recentUpdates.compute(key, (k, cur) ->
+                            cur != null && now - cur.creationMillis() < window ? cur : candidate);
+                    if (kept == candidate) {
+                        previousStamps.put(key, now); // the gap history outlives expiry
+                    }
+                }
+                // The mirror tracks EVERY event cell regardless of the stamp
+                // decision — it must never drift from the model's last-seen
+                // text, or a later genuine change could be misjudged.
+                textMirror.put(key, newText);
+            }
+        }
+        ensureExpiryTimerArmed();
+    }
+
+    /** Snapshots the whole model into the text mirror — the baseline for onlyIfChanged and direction. */
+    private void seedTextMirror() {
+        int columnCount = model.getColumnCount();
+        int rowCount = model.getRowCount();
+        for (int r = 0; r < rowCount; r++) {
+            for (int c = 0; c < columnCount; c++) {
+                textMirror.put(cellKey(r, c), safeText(model.getValueAt(r, c)));
+            }
+        }
+    }
+
+    /**
+     * Captures the PRE-EVENT baseline when a flash is installed: models fire
+     * events AFTER mutating their values, so a mirror seeded at event time
+     * would hold the NEW text — swallowing the first genuine change (no stamp
+     * under onlyIfChanged, direction NONE). Seeding while the model still
+     * stands as-installed lets the first change stamp and carry a real
+     * direction. The static theme default has no install hook: a table that
+     * consults only the static default falls back to event-time seeding, so
+     * its first event sets the baseline instead of flashing.
+     */
+    private void seedTextMirrorAtInstall() {
+        if (model != null && effectiveWindowMillis() > 0) {
+            textMirror.clear();
+            seedTextMirror();
+        }
+    }
+
+    /**
+     * Direction of a text change: numeric compare of the mirror's old text vs
+     * the model's new text after stripping {@code '$'}, {@code ','} and
+     * whitespace; {@code UP}/{@code DOWN} when both parse and differ,
+     * {@code NONE} when equal — or when EITHER side fails to parse.
+     */
+    private static TableFlashConfig.Direction numericDirection(String oldText, String newText) {
+        Double before = parseNumeric(oldText);
+        Double after = parseNumeric(newText);
+        if (before == null || after == null) {
+            return TableFlashConfig.Direction.NONE;
+        }
+        int cmp = Double.compare(before, after);
+        return cmp < 0 ? TableFlashConfig.Direction.UP      // old < new: the value increased
+                : cmp > 0 ? TableFlashConfig.Direction.DOWN // old > new: the value decreased
+                : TableFlashConfig.Direction.NONE;          // numerically equal
+    }
+
+    /** Parses market junk ("$1,234.56", padded) to a number, or {@code null} when the text is not numeric. */
+    private static Double parseNumeric(String text) {
+        if (text == null) {
+            return null;
+        }
+        String cleaned = text.replace("$", "").replace(",", "").replaceAll("\\s", "");
+        if (cleaned.isEmpty()) {
+            return null;
+        }
+        try {
+            return Double.parseDouble(cleaned);
+        } catch (NumberFormatException ignored) {
+            return null; // non-numeric text carries no direction
+        }
+    }
+
+    private static String safeText(String s) {
+        return s == null ? "" : s;
+    }
+
+    /**
+     * Remaps flash state after {@code block} rows landed AT/AFTER
+     * {@code insertRow} (indexing: post-change). Stamps with their
+     * directions — plus the text mirror and the gap history — move with
+     * their rows: everything at/below the insertion point slides down by
+     * the block, everything above keeps its index. A stamp can only exist
+     * at a pre-change row &lt; old row count, so no stamp ever lands beyond
+     * the model.
+     */
+    private void remapStampsAfterRowInsert(int insertRow, int block) {
+        if (recentUpdates.isEmpty() && textMirror.isEmpty() && previousStamps.isEmpty()) {
+            return;
+        }
+        java.util.function.LongUnaryOperator slideDown = key -> {
+            int r = (int) (key >> 32);
+            int c = (int) (key & 0xFFFFFFFFL);
+            return r >= insertRow ? cellKey(r + block, c) : key;
+        };
+        remapFlashValues(recentUpdates, slideDown, null);
+        remapFlashValues(textMirror, slideDown, null);
+        remapFlashValues(previousStamps, slideDown, null);
+        // The rows that just landed have no observed text yet: seed their
+        // mirror entries so a lazy re-emit over the new content compares
+        // against the text that actually arrived (not against nothing).
+        if (model != null && effectiveWindowMillis() > 0) {
+            int columnCount = model.getColumnCount();
+            for (int r = insertRow, end = Math.min(insertRow + block, model.getRowCount()); r < end; r++) {
+                for (int c = 0; c < columnCount; c++) {
+                    textMirror.putIfAbsent(cellKey(r, c), safeText(model.getValueAt(r, c)));
                 }
             }
         }
@@ -384,59 +565,52 @@ public class Table extends AbstractComponent implements TableModelListener {
     }
 
     /**
-     * Remaps flash stamps after {@code block} rows landed AT/AFTER
-     * {@code insertRow} (indexing: post-change). Stamps below the insertion
-     * point slide down with their rows; stamps above keep their index. A stamp
-     * can only exist at a pre-change row &lt; old row count, so no stamp ever
-     * lands beyond the model.
-     */
-    private void remapStampsAfterRowInsert(int insertRow, int block) {
-        if (recentUpdates.isEmpty()) {
-            return;
-        }
-        var remapped = new java.util.HashMap<Long, Long>(recentUpdates.size() * 2);
-        recentUpdates.forEach((key, stamp) -> {
-            int r = (int) (key >> 32);
-            int c = (int) (key & 0xFFFFFFFFL);
-            if (r >= insertRow) {
-                r += block;
-            }
-            remapped.put(cellKey(r, c), stamp);
-        });
-        recentUpdates.clear();
-        recentUpdates.putAll(remapped);
-        ensureExpiryTimerArmed();
-    }
-
-    /**
-     * Remaps flash stamps after rows {@code [removedFirst..removedLast]} were
-     * deleted: stamps above keep their index, stamps inside the removed block
-     * DIE with their content (the successor slot must not inherit a flash it
-     * didn't earn), stamps below slide up by the block size.
+     * Remaps flash state after rows {@code [removedFirst..removedLast]} were
+     * deleted: everything above keeps its index, everything below slides up
+     * by the block size, and the stamps, directions, mirror entries AND gap
+     * history of the removed rows DIE with their content (the successor slot
+     * must not inherit a flash — or a rate limit — it didn't earn).
      */
     private void remapStampsAfterRowRemoval(int removedFirst, int removedLast) {
-        if (recentUpdates.isEmpty()) {
+        if (recentUpdates.isEmpty() && textMirror.isEmpty() && previousStamps.isEmpty()) {
             return;
         }
         int block = removedLast - removedFirst + 1;
-        var remapped = new java.util.HashMap<Long, Long>(recentUpdates.size() * 2);
-        recentUpdates.forEach((key, stamp) -> {
+        java.util.function.LongUnaryOperator slideUp = key -> {
             int r = (int) (key >> 32);
             int c = (int) (key & 0xFFFFFFFFL);
-            if (r < removedFirst) {
-                remapped.put(key, stamp);
-            } else if (r > removedLast) {
-                remapped.put(cellKey(r - block, c), stamp);
-            }
-            // r inside the removed block: the content is gone — stamp dies.
-        });
-        recentUpdates.clear();
-        recentUpdates.putAll(remapped);
+            return r > removedLast ? cellKey(r - block, c) : key;
+        };
+        java.util.function.LongPredicate insideRemovedBlock = key -> {
+            int r = (int) (key >> 32);
+            return r >= removedFirst && r <= removedLast;
+        };
+        remapFlashValues(recentUpdates, slideUp, insideRemovedBlock);
+        remapFlashValues(textMirror, slideUp, insideRemovedBlock);
+        remapFlashValues(previousStamps, slideUp, insideRemovedBlock);
         if (recentUpdates.isEmpty()) {
             stopExpiryTimer();
         } else {
             ensureExpiryTimerArmed();
         }
+    }
+
+    /** Applies one row-index mapping to one cellKey→V map (stamps, mirror and gap history share the same mapping). */
+    private static <V> void remapFlashValues(ConcurrentHashMap<Long, V> map,
+                                             java.util.function.LongUnaryOperator rowKeyFn,
+                                             java.util.function.LongPredicate drop) {
+        if (map.isEmpty()) {
+            return;
+        }
+        var remapped = new java.util.HashMap<Long, V>(map.size() * 2);
+        map.forEach((key, value) -> {
+            if (drop != null && drop.test(key)) {
+                return; // the content is gone — its flash state dies
+            }
+            remapped.put(rowKeyFn.applyAsLong(key), value);
+        });
+        map.clear();
+        map.putAll(remapped);
     }
 
     /**
@@ -450,9 +624,15 @@ public class Table extends AbstractComponent implements TableModelListener {
             if (!recentUpdates.isEmpty()) {
                 recentUpdates.clear();
             }
+            // Flash-off drops the text mirror whole: its content universe ends
+            // with the flash. The gap HISTORY deliberately survives — the rate
+            // limit holds across off/on cycles just as it holds across expiry.
+            if (!textMirror.isEmpty()) {
+                textMirror.clear();
+            }
         } else {
             long now = clock.getAsLong();
-            recentUpdates.entrySet().removeIf(entry -> now - entry.getValue() >= window);
+            recentUpdates.entrySet().removeIf(entry -> now - entry.getValue().creationMillis() >= window);
         }
         invalidate();
         if (recentUpdates.isEmpty()) {
@@ -524,8 +704,13 @@ public class Table extends AbstractComponent implements TableModelListener {
             remapStampsAfterRowInsert(e.firstRow(), e.lastRow() - e.firstRow() + 1);
         } else if (e.type() == TableModelEventType.ROWS_REMOVED) {
             remapStampsAfterRowRemoval(e.firstRow(), e.lastRow());
-        } else if (!recentUpdates.isEmpty()) {
+        } else if (!(recentUpdates.isEmpty() && textMirror.isEmpty() && previousStamps.isEmpty())) {
+            // Only STRUCTURE_CHANGED drops whole: a wholesale re-layout cannot
+            // be mapped index-to-index, so stamps, mirror and gap history all
+            // lose their meaning at once.
             recentUpdates.clear();
+            textMirror.clear();
+            previousStamps.clear();
             stopExpiryTimer();
         }
         // Clamp selection to the valid range after any structural change
@@ -1005,19 +1190,24 @@ public class Table extends AbstractComponent implements TableModelListener {
     }
 
     private void drawRow(TextGraphics graphics, int y, List<String> cells, TextCell style, boolean isHeader,
-                         Map<Integer, TextCell> cellOverrides) {
+                         RowFlash flash) {
         int x = 0;
         int columnCount = model == null ? 0 : model.getColumnCount();
         for (int i = 0; i < columnCount; i++) {
-            String text = i < cells.size() ? cells.get(i) : "";
+            String text;
+            if (flash != null && flash.glyphTexts() != null && flash.glyphTexts().containsKey(i)) {
+                text = flash.glyphTexts().get(i); // glyph-prefixed displayed text (draw-time only)
+            } else {
+                text = i < cells.size() ? cells.get(i) : "";
+            }
             String truncated = TerminalTextUtils.truncate(text, columnWidths[i]);
             int textWidth = TerminalTextUtils.getTrueWidth(truncated);
             Alignment alignment = getColumnAlignment(i);
             // Per-cell update flash (Joe, 2026-12-04): a freshly updated column
             // draws in its flashed style (text AND its padding, so the flash
             // covers the whole cell); separators keep the row style.
-            TextCell cellStyle = cellOverrides == null ? style
-                    : cellOverrides.getOrDefault(i, style);
+            TextCell cellStyle = flash == null ? style
+                    : flash.styles().getOrDefault(i, style);
             if (alignment == Alignment.RIGHT) {
                 int pad = columnWidths[i] - textWidth;
                 if (pad > 0) {
@@ -1039,39 +1229,59 @@ public class Table extends AbstractComponent implements TableModelListener {
         }
     }
 
+    /** Per-row flash state at draw: the flashed styles, plus any glyph-prefixed display texts (Card 2). */
+    private record RowFlash(Map<Integer, TextCell> styles, Map<Integer, String> glyphTexts) {}
+
     /**
-     * Per-cell flash overrides for one row: columns with a fresh update stamp
-     * (outside their window = lazily expired and dropped) map to the flashed
-     * style. Returns null when nothing is pending — the common case pays
-     * nothing but a volatile read.
+     * Flash state for one row: columns with a fresh update stamp (outside
+     * their window = lazily expired and dropped) map to the flashed style;
+     * a stamped column whose direction is known, under a config that opts
+     * into glyphs, ALSO maps to its glyph-prefixed DISPLAY text. Returns
+     * null when nothing is pending — the common case pays nothing but a
+     * volatile read.
      */
-    private Map<Integer, TextCell> freshCellOverrides(int row, TextCell style) {
+    private RowFlash freshCellOverrides(int row, TextCell style) {
         long window = effectiveWindowMillis();
         if (window <= 0 || recentUpdates.isEmpty()) {
             return null;
         }
-        Map<Integer, TextCell> overrides = null;
+        TableFlashConfig cfg = flashStyleSource();
+        Map<Integer, TextCell> styles = null;
+        Map<Integer, String> glyphTexts = null;
         long now = clock.getAsLong();
         int columnCount = model == null ? 0 : model.getColumnCount();
         for (int c = 0; c < columnCount; c++) {
-            Long stamp = recentUpdates.get(cellKey(row, c));
+            long key = cellKey(row, c);
+            Stamp stamp = recentUpdates.get(key);
             if (stamp == null) {
                 continue;
             }
-            if (now - stamp >= window) {
-                recentUpdates.remove(cellKey(row, c)); // lazy expiry (covers a stopped timer)
+            if (now - stamp.creationMillis() >= window) {
+                recentUpdates.remove(key); // lazy expiry (covers a stopped timer)
                 continue;
             }
-            if (overrides == null) {
-                overrides = new HashMap<>();
+            if (styles == null) {
+                styles = new HashMap<>();
             }
             // phaseFraction contract: elapsed/window in [0, 1). The >= window
             // case expired above; a clock rewound below its own stamp clamps
             // to 0 rather than feeding the resolver a negative phase.
-            double phaseFraction = Math.max(0.0, (double) (now - stamp) / window);
-            overrides.put(c, flashStyle(row, c, style, phaseFraction));
+            double phaseFraction = Math.max(0.0, (double) (now - stamp.creationMillis()) / window);
+            styles.put(c, flashStyle(cfg, row, c, style, phaseFraction, stamp.direction()));
+            if (cfg != null && cfg.directionAware() && cfg.directionGlyphs()
+                    && stamp.direction() != TableFlashConfig.Direction.NONE) {
+                boolean up = stamp.direction() == TableFlashConfig.Direction.UP;
+                String glyph = up ? cfg.upGlyph() : cfg.downGlyph();
+                String fallback = up ? TableFlashConfig.DEFAULT_UP_GLYPH : TableFlashConfig.DEFAULT_DOWN_GLYPH;
+                if (glyphTexts == null) {
+                    glyphTexts = new HashMap<>();
+                }
+                // Draw-time prefix ONLY: the glyph never enters the stamp or
+                // the text mirror; truncation applies downstream.
+                glyphTexts.put(c, (glyph != null ? glyph : fallback) + " " + safeText(model.getValueAt(row, c)));
+            }
         }
-        return overrides;
+        return styles == null ? null : new RowFlash(styles, glyphTexts);
     }
 
     /**
@@ -1080,18 +1290,17 @@ public class Table extends AbstractComponent implements TableModelListener {
      * built-in ladder. Each configured tier is the WHOLE flash look; the
      * built-in brighten+bold applies only when no custom tier answers.
      *
-     * <p>Card 1 scope: the global config decides; per-column overrides and
-     * the FADE/AFTERGLOW ladders ride in Cards 2–3, and direction is inert
-     * (always {@link TableFlashConfig.Direction#NONE} until stamping stores
-     * one).
+     * <p>Card 2: the resolver receives the direction STORED AT STAMP TIME —
+     * direction-aware configs deliver UP/DOWN/NONE as captured; the built-in
+     * look stays neutral bright+bold for EVERY direction (directional colors
+     * are Card 3).
      */
-    private TextCell flashStyle(int row, int col, TextCell base, double phaseFraction) {
-        TableFlashConfig cfg = flashStyleSource();
+    private TextCell flashStyle(TableFlashConfig cfg, int row, int col, TextCell base,
+                                double phaseFraction, TableFlashConfig.Direction direction) {
         if (cfg != null) {
             TableFlashConfig.FlashStyle resolver = cfg.resolver();
             if (resolver != null) {
-                TextCell custom = resolver.apply(row, col,
-                        TableFlashConfig.Direction.NONE, base, phaseFraction);
+                TextCell custom = resolver.apply(row, col, direction, base, phaseFraction);
                 if (custom != null) {
                     return custom;
                 }

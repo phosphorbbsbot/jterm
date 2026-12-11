@@ -144,6 +144,34 @@ DIRECTIONAL base = BRIGHT_GREEN/BRIGHT_RED fg + BOLD, bg kept), fraction of wind
 - NO SGR.BLINK anywhere (blink-visibility law, MenuPanel 10/20: clients coalesce
   bracketed blink against frame floods).
 
+## Card 2 (stamp intelligence) — verifier notes
+
+- Stamp record becomes (creationMillis, Direction) per cell; a SECOND map keeps the
+  previous stamp creation AFTER expiry (minGap compares against it — gap law holds vs
+  expired stamps too). Mirror map remaps WITH stamps; cleared on STRUCTURE_CHANGED /
+  setModel / flash-off.
+- Direction is decided at STAMP time; an active-window putIfAbsent miss never refreshes
+  stamp or direction (first-stamp-wins); a gap-blocked attempt does nothing except mirror
+  update. Built-in style stays neutral bright+bold in Card 2 — the dial receives the real
+  Direction (resolver tests assert UP/DOWN/NONE delivery); directional COLORS + ladders
+  are Card 3.
+
+## Dispatcher ratifications (Card 1 @ 6b9f4ef — binding for cards 2–4)
+1. `getUpdateHighlight()` after `setUpdateHighlightMillis(n>0)` returns the SYNTHESIZED
+   legacy config; null only when OFF.
+2. A resolver returning null falls through to forcedStyle, then built-in (declining
+   resolver defers — "null = built-in" is the dial's bottom tier, per-tier).
+3. `decay(null)`/`scope(null)` reset to defaults; `setColumnFlash(col, null)` clears
+   (nullable-safe law).
+4. Custom tiers render exactly as configured — the built-in look never rides on top.
+5. Static default is process-wide: every test class clears it in @AfterEach (cards 2+
+   copy this hygiene).
+
+## Dispatcher notes (Card 3 — sweep nuance)
+`sweepExpired`'s map-level `removeIf` must not prematurely drop a stamp whose COLUMN
+window exceeds the global one — prune with the max effective window (config/columns) or
+per-key window checks. Per-column window is also the expiry driver in `freshCellOverrides`.
+
 ## Cards (dispatched ONE AT A TIME, dispatcher verifies each before stacking)
 
 ### Card 1 — flash-config: TableFlashConfig + Table entry points + style dial

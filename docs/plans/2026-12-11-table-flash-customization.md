@@ -156,6 +156,20 @@ DIRECTIONAL base = BRIGHT_GREEN/BRIGHT_RED fg + BOLD, bg kept), fraction of wind
   Direction (resolver tests assert UP/DOWN/NONE delivery); directional COLORS + ladders
   are Card 3.
 
+## Card 3 (presentation) — verifier notes
+- Per-column override resolution goes LIVE: window/decay/directionAware/onlyIfChanged/
+  minGap/forcedStyle — column value when set, else global. This REPLACES the Card 2
+  "column overrides inert" pin — amending THAT ONE pin in TableFlashStampingTest is
+  sanctioned (the inertness law was card-2-scoped); no other StampingTest law changes.
+- Direction facts (Card 2 landed): record = (creationMillis, Direction); dial receives
+  real UP/DOWN/NONE only under directionAware=true (non-direction-aware configs still
+  deliver NONE, so card-1 pins held verbatim); mirror seeded at INSTALL time and
+  re-seeded when found empty; gap history survives expiry + flash-off and rides the
+  shared remap; glyphs are DRAW-TIME prefixes on the stamped column (cell scope).
+- Ladder pin (exact): DIRECTIONAL FADE step 3 = directional fg KEPT without bold (the
+  color is the signal); NEUTRAL FADE step 3 = plain fg + bold (weight is the signal).
+  AFTERGLOW phase 2 = SGR.DIM replaces bold; directional phase 2 = DIM + directional fg.
+
 ## Dispatcher ratifications (Card 1 @ 6b9f4ef — binding for cards 2–4)
 1. `getUpdateHighlight()` after `setUpdateHighlightMillis(n>0)` returns the SYNTHESIZED
    legacy config; null only when OFF.

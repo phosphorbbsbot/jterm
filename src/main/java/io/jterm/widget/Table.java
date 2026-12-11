@@ -393,10 +393,11 @@ public class Table extends AbstractComponent implements TableModelListener {
         if (textMirror.isEmpty()) {
             seedTextMirror();
         }
-        // Stamp policy — Card 2 resolves the GLOBAL config only (per-column
-        // overrides stay inert until Card 3): a legacy window runs the
-        // stamp-always defaults; a config opts into change-only filtering,
-        // rate limiting and direction capture.
+        // Stamp policy — Card 3 lives the per-column resolution: these are the
+        // GLOBAL defaults; a ColumnFlash on the event's column overrides each
+        // of them per cell (window/onlyIfChanged/minGap/directionAware). A
+        // legacy window runs the stamp-always defaults; a config opts into
+        // change-only filtering, rate limiting and direction capture.
         TableFlashConfig policy = flashStyleSource();
         boolean onlyIfChanged = policy != null && policy.onlyIfChanged();
         long minGap = policy != null ? policy.minGapMillis() : 0;
@@ -423,33 +424,44 @@ public class Table extends AbstractComponent implements TableModelListener {
                     continue;
                 }
                 long key = cellKey(r, c);
+                // Per-column override resolution (Card 3 GOES LIVE): the
+                // column's own values when a ColumnFlash is installed on this
+                // column, else the global policy's. The window override is the
+                // expiry driver everywhere (validity, sweep, lazy draw).
+                TableFlashConfig.ColumnFlash cf = columnFlashes.get(c);
+                long winC = cf != null ? cf.windowMillis() : window;
+                boolean oicC = cf != null ? cf.onlyIfChanged() : onlyIfChanged;
+                long gapC = cf != null ? cf.minGapMillis() : minGap;
+                boolean awareC = cf != null && cf.directionAware() != null
+                        ? cf.directionAware() : directionAware;
                 String newText = safeText(model.getValueAt(r, c));
                 String oldText = textMirror.get(key);
                 Stamp existing = recentUpdates.get(key);
                 boolean attemptStamp = true;
-                if (existing != null && now - existing.creationMillis() < window) {
-                    attemptStamp = false; // first stamp in the window wins: anchor AND direction never refresh
-                } else if (onlyIfChanged && newText.equals(oldText == null ? "" : oldText)) {
+                if (existing != null && now - existing.creationMillis() < winC) {
+                    attemptStamp = false; // first stamp in the CELL's window wins: anchor AND direction never refresh
+                } else if (oicC && newText.equals(oldText == null ? "" : oldText)) {
                     attemptStamp = false; // change-only policy: identical text stamps nothing
-                } else if (minGap > 0) {
+                } else if (gapC > 0) {
                     Long prev = previousStamps.get(key); // the PREVIOUS creation — kept even after expiry
-                    if (prev != null && now - prev < minGap) {
+                    if (prev != null && now - prev < gapC) {
                         attemptStamp = false; // rate-limited: no stamp, no window move; the mirror still tracks
                     }
                 }
                 if (attemptStamp) {
                     // Direction is decided AT STAMP TIME: the mirror's old text
-                    // vs the model's new text (direction-aware configs only;
-                    // legacy and neutral configs store NONE).
-                    TableFlashConfig.Direction direction = directionAware
+                    // vs the model's new text (per-column-resolved awareness
+                    // only; neutral columns store NONE).
+                    TableFlashConfig.Direction direction = awareC
                             ? numericDirection(oldText, newText)
                             : TableFlashConfig.Direction.NONE;
                     Stamp candidate = new Stamp(now, direction);
                     // compute() keeps an ACTIVE existing record under
                     // concurrent emits (first-stamp-wins stays atomic) and
-                    // re-anchors an EXPIRED leftover fresh.
+                    // re-anchors an EXPIRED leftover fresh — the cell's OWN
+                    // window decides what "active" means.
                     Stamp kept = recentUpdates.compute(key, (k, cur) ->
-                            cur != null && now - cur.creationMillis() < window ? cur : candidate);
+                            cur != null && now - cur.creationMillis() < winC ? cur : candidate);
                     if (kept == candidate) {
                         previousStamps.put(key, now); // the gap history outlives expiry
                     }
@@ -632,7 +644,15 @@ public class Table extends AbstractComponent implements TableModelListener {
             }
         } else {
             long now = clock.getAsLong();
-            recentUpdates.entrySet().removeIf(entry -> now - entry.getValue().creationMillis() >= window);
+            // Per-column windows (Card 3): a stamp retires by ITS column's
+            // resolved window — the map-level sweep must NOT drop a stamp
+            // whose column window exceeds the global one (plan sweep nuance).
+            recentUpdates.entrySet().removeIf(entry -> {
+                int col = (int) (entry.getKey() & 0xFFFFFFFFL);
+                TableFlashConfig.ColumnFlash cf = columnFlashes.get(col);
+                long win = cf != null ? cf.windowMillis() : window;
+                return now - entry.getValue().creationMillis() >= win;
+            });
         }
         invalidate();
         if (recentUpdates.isEmpty()) {
@@ -1234,41 +1254,69 @@ public class Table extends AbstractComponent implements TableModelListener {
 
     /**
      * Flash state for one row: columns with a fresh update stamp (outside
-     * their window = lazily expired and dropped) map to the flashed style;
-     * a stamped column whose direction is known, under a config that opts
-     * into glyphs, ALSO maps to its glyph-prefixed DISPLAY text. Returns
-     * null when nothing is pending — the common case pays nothing but a
-     * volatile read.
+     * their own column window = lazily expired and dropped) map to the flashed
+     * style; a stamped column whose direction is known, under a config that
+     * opts into glyphs, ALSO maps to its glyph-prefixed DISPLAY text. Under
+     * {@code Scope.ROW} every cell of the row takes the flash (the ROW driver
+     * is the first live stamped column). Returns null when nothing is pending
+     * — the common case pays nothing but a volatile read.
      */
     private RowFlash freshCellOverrides(int row, TextCell style) {
-        long window = effectiveWindowMillis();
-        if (window <= 0 || recentUpdates.isEmpty()) {
+        long globalWindow = effectiveWindowMillis();
+        if (globalWindow <= 0 || recentUpdates.isEmpty()) {
             return null;
         }
         TableFlashConfig cfg = flashStyleSource();
+        // Scope is a GLOBAL config knob (ColumnFlash carries none): ROW
+        // expands each live stamp's flash to the whole row; CELL (and legacy)
+        // keeps the stamped cells only.
+        boolean rowScope = cfg != null && cfg.scope() == TableFlashConfig.Scope.ROW;
         Map<Integer, TextCell> styles = null;
         Map<Integer, String> glyphTexts = null;
         long now = clock.getAsLong();
         int columnCount = model == null ? 0 : model.getColumnCount();
+        // ROW driver: the FIRST live stamped column of the row. Its stamp
+        // state (phase, direction, decay, forced style) paints the row's
+        // remaining cells — "any stamped cell in the row lights the whole row".
+        int driverCol = -1;
+        Stamp driverStamp = null;
+        long driverElapsed = 0;
+        long driverWindow = 0;
+        double driverPhase = 0;
+        TableFlashConfig.Decay driverDecay = TableFlashConfig.Decay.HARD;
+        TextCell driverForced = null;
+        boolean driverAware = false;
         for (int c = 0; c < columnCount; c++) {
             long key = cellKey(row, c);
             Stamp stamp = recentUpdates.get(key);
             if (stamp == null) {
                 continue;
             }
-            if (now - stamp.creationMillis() >= window) {
-                recentUpdates.remove(key); // lazy expiry (covers a stopped timer)
+            // Per-column window resolution goes LIVE (Card 3): lazy expiry AND
+            // the phase both run on the cell's OWN resolved window — a column
+            // override outliving the global window keeps flashing here.
+            TableFlashConfig.ColumnFlash cf = columnFlashes.get(c);
+            long winC = cf != null ? cf.windowMillis() : globalWindow;
+            if (now - stamp.creationMillis() >= winC) {
+                recentUpdates.remove(key); // lazy expiry at the CELL's window (covers a stopped timer)
                 continue;
             }
+            long elapsed = Math.max(0, now - stamp.creationMillis());
+            // phaseFraction contract: elapsed/window in [0, 1) — of the cell's
+            // OWN window. A clock rewound below its stamp clamps to 0.
+            double phaseFraction = Math.max(0.0, (double) elapsed / winC);
+            TableFlashConfig.Decay decay = decayForColumn(cf, cfg);
+            TextCell forced = forcedForColumn(cf, cfg);
+            boolean aware = directionAwareForColumn(cf, cfg);
             if (styles == null) {
                 styles = new HashMap<>();
             }
-            // phaseFraction contract: elapsed/window in [0, 1). The >= window
-            // case expired above; a clock rewound below its own stamp clamps
-            // to 0 rather than feeding the resolver a negative phase.
-            double phaseFraction = Math.max(0.0, (double) (now - stamp.creationMillis()) / window);
-            styles.put(c, flashStyle(cfg, row, c, style, phaseFraction, stamp.direction()));
-            if (cfg != null && cfg.directionAware() && cfg.directionGlyphs()
+            styles.put(c, flashStyle(cfg, row, c, style, elapsed, winC, phaseFraction,
+                    stamp.direction(), decay, forced, aware));
+            // Glyphs are GLOBAL-flag knobs (directionGlyphs/up/down — the
+            // ColumnFlash carries none): a known stored direction under the
+            // glyph flag prefixes the STAMPED column's displayed text.
+            if (cfg != null && cfg.directionGlyphs()
                     && stamp.direction() != TableFlashConfig.Direction.NONE) {
                 boolean up = stamp.direction() == TableFlashConfig.Direction.UP;
                 String glyph = up ? cfg.upGlyph() : cfg.downGlyph();
@@ -1280,23 +1328,81 @@ public class Table extends AbstractComponent implements TableModelListener {
                 // the text mirror; truncation applies downstream.
                 glyphTexts.put(c, (glyph != null ? glyph : fallback) + " " + safeText(model.getValueAt(row, c)));
             }
+            if (rowScope && driverCol < 0) {
+                driverCol = c;
+                driverStamp = stamp;
+                driverElapsed = elapsed;
+                driverWindow = winC;
+                driverPhase = phaseFraction;
+                driverDecay = decay;
+                driverForced = forced;
+                driverAware = aware;
+            }
         }
-        return styles == null ? null : new RowFlash(styles, glyphTexts);
+        if (styles == null) {
+            return null;
+        }
+        if (rowScope && driverCol >= 0) {
+            for (int c = 0; c < columnCount; c++) {
+                if (styles.containsKey(c)) {
+                    continue; // stamped cells keep their OWN resolution
+                }
+                // Every other cell of the row takes the stamped cell's flash:
+                // the resolver is consulted per column (row, col, the DRIVER's
+                // direction/phase, this column's base), then the driver's
+                // forced tier, then the built-in ladder of the driver's decay
+                // over this cell's base. Glyphs stay column-scoped (above).
+                styles.put(c, flashStyle(cfg, row, c, style, driverElapsed, driverWindow,
+                        driverPhase, driverStamp.direction(), driverDecay, driverForced, driverAware));
+            }
+        }
+        return new RowFlash(styles, glyphTexts);
+    }
+
+    /** Per-column decay: the column's own when set, else the global config's (HARD when none). */
+    private static TableFlashConfig.Decay decayForColumn(TableFlashConfig.ColumnFlash cf,
+                                                        TableFlashConfig cfg) {
+        if (cf != null && cf.decay() != null) {
+            return cf.decay();
+        }
+        return cfg != null ? cfg.decay() : TableFlashConfig.Decay.HARD;
+    }
+
+    /** Per-column forced style: the column's own when set, else the global config's (none when legacy). */
+    private static TextCell forcedForColumn(TableFlashConfig.ColumnFlash cf, TableFlashConfig cfg) {
+        if (cf != null && cf.forcedStyle() != null) {
+            return cf.forcedStyle();
+        }
+        return cfg != null ? cfg.forcedStyle() : null;
+    }
+
+    /** Per-column tri-state direction awareness: the column's own when set, else the global config's. */
+    private static boolean directionAwareForColumn(TableFlashConfig.ColumnFlash cf,
+                                                  TableFlashConfig cfg) {
+        if (cf != null && cf.directionAware() != null) {
+            return cf.directionAware();
+        }
+        return cfg != null && cfg.directionAware();
     }
 
     /**
      * Resolves the flash look for one stamped cell — the style dial
-     * (Joe, 2026-12-11): a resolver result &gt; the forced style &gt; the
-     * built-in ladder. Each configured tier is the WHOLE flash look; the
-     * built-in brighten+bold applies only when no custom tier answers.
+     * (Joe, 2026-12-11): a resolver result &gt; the effective forced style
+     * (the column's own when set, else the global) &gt; the built-in DECAY
+     * LADDER. Each configured tier is the WHOLE flash look; the built-in
+     * ladder applies only when no custom tier answers.
      *
-     * <p>Card 2: the resolver receives the direction STORED AT STAMP TIME —
-     * direction-aware configs deliver UP/DOWN/NONE as captured; the built-in
-     * look stays neutral bright+bold for EVERY direction (directional colors
-     * are Card 3).
+     * <p>Card 3: the built-in tier is the plan's ladder table, phase = elapsed
+     * over the cell's resolved window. The DIRECTIONAL base (direction-aware
+     * config + a stored UP/DOWN) recolors the foreground BRIGHT_GREEN /
+     * BRIGHT_RED at EVERY ladder step; the background and unrelated modifiers
+     * always stay the base's own. NO SGR.BLINK anywhere (blink-visibility law).
      */
     private TextCell flashStyle(TableFlashConfig cfg, int row, int col, TextCell base,
-                                double phaseFraction, TableFlashConfig.Direction direction) {
+                                long elapsed, long window, double phaseFraction,
+                                TableFlashConfig.Direction direction,
+                                TableFlashConfig.Decay decay, TextCell forced,
+                                boolean directionAware) {
         if (cfg != null) {
             TableFlashConfig.FlashStyle resolver = cfg.resolver();
             if (resolver != null) {
@@ -1305,12 +1411,72 @@ public class Table extends AbstractComponent implements TableModelListener {
                     return custom;
                 }
             }
-            TextCell forced = cfg.forcedStyle();
-            if (forced != null) {
-                return forced;
+        }
+        if (forced != null) {
+            return forced;
+        }
+        Color dirFg = directionAware && direction != TableFlashConfig.Direction.NONE
+                ? directionalFg(direction) : null;
+        return builtInLadder(base, decay, dirFg, elapsed, window);
+    }
+
+    /**
+     * The built-in decay ladder, phase = elapsed/window (step boundaries in
+     * exact long arithmetic). HARD: one un-stepped bright+BOLD step — byte-for-
+     * byte today's look. FADE: [0,1/3) bright+BOLD; [1/3,2/3) bright (BOLD
+     * dropped); [2/3,1) NEUTRAL keeps BOLD on the plain fg (weight is the
+     * signal) while DIRECTIONAL keeps the fg color without BOLD (the color is
+     * the signal). AFTERGLOW: [0,2/5) bright+BOLD; [2/5,1) SGR.DIM replaces
+     * BOLD, fg plain (neutral) or directional kept. The background and the
+     * base's unrelated modifiers always survive; a flash is a transform of
+     * the base (SUN/NE shape).
+     */
+    private static TextCell builtInLadder(TextCell base, TableFlashConfig.Decay decay,
+                                          Color dirFg, long elapsed, long window) {
+        boolean bright;
+        boolean bold;
+        boolean dim;
+        switch (decay) {
+            case FADE -> {
+                if (3 * elapsed < window) {
+                    bright = true; bold = true; dim = false;   // [0, 1/3): bright + BOLD
+                } else if (3 * elapsed < 2 * window) {
+                    bright = true; bold = false; dim = false;  // [1/3, 2/3): bright, BOLD dropped
+                } else {
+                    bold = dirFg == null;                      // [2/3, 1): the asymmetry pin
+                    bright = false; dim = false;
+                }
+            }
+            case AFTERGLOW -> {
+                if (5 * elapsed < 2 * window) {
+                    bright = true; bold = true; dim = false;   // [0, 2/5): bright + BOLD
+                } else {
+                    bright = false; bold = false; dim = true;  // [2/5, 1): SGR.DIM replaces BOLD
+                }
+            }
+            default -> {
+                bright = true; bold = true; dim = false;       // HARD: the whole window is step 1
             }
         }
-        return flashedCell(base); // built-in HARD (today's look)
+        Color fg = dirFg != null ? dirFg : bright ? brighten(base.fg()) : base.fg();
+        var mods = base.modifiers().isEmpty()
+                ? EnumSet.noneOf(SGR.class)
+                : EnumSet.copyOf(base.modifiers());
+        if (bold) {
+            mods.add(SGR.BOLD);
+        } else {
+            mods.remove(SGR.BOLD);
+        }
+        if (dim) {
+            mods.add(SGR.DIM); // never BLINK (blink-visibility law, MenuPanel 10/20)
+        }
+        return new TextCell(' ', fg, base.bg(), mods.toArray(new SGR[0]));
+    }
+
+    /** The built-in directional base color: BRIGHT_GREEN for UP, BRIGHT_RED for DOWN. */
+    private static Color directionalFg(TableFlashConfig.Direction direction) {
+        return direction == TableFlashConfig.Direction.UP
+                ? AnsiColor.BRIGHT_GREEN : AnsiColor.BRIGHT_RED;
     }
 
     /**
@@ -1327,20 +1493,6 @@ public class Table extends AbstractComponent implements TableModelListener {
             return null; // legacy opt-in: the look is always the built-in ladder
         }
         return defaultFlash;
-    }
-
-    /**
-     * The flashed variant of a resolved cell style: brightened foreground +
-     * BOLD, WITH the original background and modifiers intact — a flash rides
-     * ON TOP of the resolved style (SUN/NE shape), so a selected/provider
-     * row keeps its identity while flashing.
-     */
-    private static TextCell flashedCell(TextCell style) {
-        EnumSet<SGR> mods = style.modifiers().isEmpty()
-                ? EnumSet.of(SGR.BOLD)
-                : EnumSet.copyOf(style.modifiers());
-        mods.add(SGR.BOLD);
-        return new TextCell(' ', brighten(style.fg()), style.bg(), mods.toArray(new SGR[0]));
     }
 
     /**

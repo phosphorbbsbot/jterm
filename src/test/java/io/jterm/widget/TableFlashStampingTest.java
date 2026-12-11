@@ -46,9 +46,15 @@ import static org.junit.jupiter.api.Assertions.*;
  *   <li>Stamps + directions move with row adds/removes (d8c2f9b mapping);
  *       the mirror remaps with the same mapping; a removed row's record dies
  *       and its successor slot inherits nothing.</li>
- *   <li>Per-column overrides stay INERT this card (resolution is Card 3);
- *       the built-in flash stays neutral bright+bold for BOTH directions
- *       (directional colors are Card 3).</li>
+ *   <li>CARD 3 AMENDMENTS (sanctioned by the plan verifier notes — the pins
+ *       below were CARD-2-SCOPED and were replaced when card 3 landed): the
+ *       per-column ColumnFlash resolution goes LIVE (window/decay/
+ *       directionAware/onlyIfChanged/minGap/forcedStyle — column value when
+ *       set, else global), replacing the original "overrides inert" pin; and
+ *       the built-in flash becomes the DIRECTIONAL base under directionAware
+ *       (BRIGHT_GREEN/BRIGHT_RED fg + BOLD, bg kept), replacing the original
+ *       neutral-for-both pin (its own title said "colors are Card 3"). All
+ *       other laws unchanged.</li>
  * </ul>
  *
  * <p>Harness identical to {@link TableUpdateHighlightTest} (scan-based
@@ -767,10 +773,14 @@ class TableFlashStampingTest {
                 "a genuine change after re-enabling stamps");
     }
 
-    // ─── Law 12: per-column overrides stay INERT this card (resolution is Card 3) ──
+    // ─── Law 12: per-column overrides GO LIVE (Card 3 amendment of the card-2 inertness pin) ──
 
     @Test
-    void columnFlashOverride_inertThisCard() {
+    void columnFlashOverride_resolutionGoesLiveInCard3() {
+        // CARD 3 AMENDMENT: card 2 pinned these same knobs as INERT; per the
+        // plan verifier notes the resolution goes live here — the column's
+        // own window/onlyIfChanged/minGap beat the global at stamp time and
+        // the column's window drives expiry (lazy AND sweep).
         var model = new LazyRowModel(new String[][]{{"AAPL", "100.00"}});
         var table = new Table(model);
         table.setUpdateHighlight(window1000().build()); // global: stamp-always, gap 0, window 1000
@@ -784,29 +794,51 @@ class TableFlashStampingTest {
         table.setBounds(TerminalPosition.TOP_LEFT, new TerminalSize(20, 4));
 
         model.setCell(0, 1, "104.50");
-        assertEquals(Long.valueOf(1_000L), table.updateStampForTesting(0, 1));
+        assertEquals(Long.valueOf(1_000L), table.updateStampForTesting(0, 1),
+                "a genuine change stamps under the column override");
 
-        clock[0] = 2_100L; // exact same text re-emitted: the override's onlyIfChanged would block it
-        model.setCell(0, 1, "104.50");
-        assertEquals(Long.valueOf(2_100L), table.updateStampForTesting(0, 1),
-                "per-column onlyIfChanged is INERT this card: the global stamp-always policy governs");
+        clock[0] = 1_050L;
+        model.setCell(0, 1, "104.50"); // same text while ACTIVE: first-stamp-wins keeps the anchor
+        assertEquals(Long.valueOf(1_000L), table.updateStampForTesting(0, 1),
+                "an active-window re-emit never restarts the flash");
 
-        clock[0] = 3_250L;
+        clock[0] = 1_400L; // 400ms ≥ the column's 300ms window — yet < the global 1000
         table.sweepExpiryForTesting();
-        clock[0] = 3_300L; // 1200ms after the previous creation: the override's minGap would block it
-        model.setCell(0, 1, "104.60");
-        assertEquals(Long.valueOf(3_300L), table.updateStampForTesting(0, 1),
-                "per-column minGapMillis is INERT this card: the global gap (0) governs");
+        assertNull(table.updateStampForTesting(0, 1),
+                "the COLUMN window governs expiry: swept at 300ms where the global 1000 would keep it");
 
-        clock[0] = 3_650L; // 350ms in: past the override's 300ms window, inside the global 1000
-        assertTrue(anyBold(draw(table, 20, 4), 0, 20),
-                "the GLOBAL window governs expiry this card: still flashing past the override's window");
+        clock[0] = 1_500L;
+        model.setCell(0, 1, "104.50"); // same text, expired: the column's onlyIfChanged(true) blocks
+        assertNull(table.updateStampForTesting(0, 1),
+                "the column's own onlyIfChanged gates the same-text re-emit (global is stamp-always)");
+
+        clock[0] = 2_100L;
+        model.setCell(0, 1, "104.60"); // genuine change, but 1100ms ≤ the column's gap 1500
+        assertNull(table.updateStampForTesting(0, 1),
+                "the column's own minGapMillis blocks the fresh stamp (global gap is 0)");
+
+        clock[0] = 2_600L; // 1600ms ≥ gap 1500
+        model.setCell(0, 1, "104.70");
+        assertEquals(Long.valueOf(2_600L), table.updateStampForTesting(0, 1),
+                "past the column gap the stamp anchors fresh");
+
+        clock[0] = 2_950L; // 350ms ≥ the column's 300ms window
+        table.sweepExpiryForTesting();
+        assertNull(table.updateStampForTesting(0, 1), "the fresh stamp expires under the column window too");
+        assertFalse(anyBold(draw(table, 20, 4), 0, 20),
+                "the COLUMN 300ms window expires the flash, not the global 1000");
     }
 
-    // ─── Law 13: the built-in flash stays neutral for BOTH directions (colors are Card 3) ──
+    // ─── Law 13: the built-in flash is the DIRECTIONAL base (Card 3 amendment of the neutral pin) ──
 
     @Test
-    void builtInFlash_staysNeutralForBothDirections() {
+    void builtInFlash_card3DirectionalBaseColors() {
+        // CARD 3 AMENDMENT: card 2 pinned the built-in look NEUTRAL for both
+        // directions ("colors are Card 3"). Card 3 delivers exactly that: under
+        // directionAware the built-in look is the DIRECTIONAL base —
+        // BRIGHT_GREEN (UP) / BRIGHT_RED (DOWN) fg + BOLD, bg kept. The law
+        // that survives verbatim: bg stays the theme's, BOLD stays, anchors
+        // never flip.
         var model = new LazyRowModel(new String[][]{{"AAPL", "100.00"}, {"MSFT", "200.00"}});
         var table = new Table(model);
         table.setUpdateHighlight(window1000().directionAware(true).build()); // no style tiers
@@ -818,16 +850,19 @@ class TableFlashStampingTest {
         model.setCell(1, 1, "95.00");  // DOWN
         var buf = draw(table, 20, 5);
         var theme = ThemeManager.active();
+        assertSame(TableFlashConfig.Direction.UP, table.updateDirectionForTesting(0, 1), "sanity: UP stored");
+        assertSame(TableFlashConfig.Direction.DOWN, table.updateDirectionForTesting(1, 1), "sanity: DOWN stored");
         for (int r = 0; r < 2; r++) {
+            var expectedFg = r == 0 ? AnsiColor.BRIGHT_GREEN : AnsiColor.BRIGHT_RED;
             var flashes = flashedCells(buf, r, 20);
             assertFalse(flashes.isEmpty(), "row " + r + " flashes");
             for (int[] xy : flashes) {
                 var cell = buf.getCell(xy[0], xy[1]);
-                assertEquals(AnsiColor.BRIGHT_WHITE, cell.fg(),
-                        "built-in look stays NEUTRAL bright+bold for direction " + r);
-                assertTrue(cell.modifiers().contains(SGR.BOLD), "built-in look stays bold");
+                assertEquals(expectedFg, cell.fg(),
+                        "built-in directional base for " + (r == 0 ? "UP" : "DOWN"));
+                assertTrue(cell.modifiers().contains(SGR.BOLD), "the directional base keeps BOLD");
                 assertSame(theme.background(), cell.bg(),
-                        "no directional color: the background stays the theme's (Card 3 territory)");
+                        "the background stays the theme's (no bg color rides on the direction)");
             }
         }
     }

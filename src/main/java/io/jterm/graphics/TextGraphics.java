@@ -1,5 +1,6 @@
 package io.jterm.graphics;
 
+import io.jterm.core.Terminal;
 import io.jterm.core.TerminalPosition;
 import io.jterm.core.TerminalSize;
 import io.jterm.screen.ScreenBuffer;
@@ -14,14 +15,41 @@ import java.util.List;
 /** Drawing primitives targeting a backing ScreenBuffer. */
 public class TextGraphics {
     private final ScreenBuffer buffer;
+    private final Terminal terminal; // nullable: the screen's terminal when the GUI supplies one
 
     /**
-     * Creates a graphics context backed by the given buffer.
+     * Creates a graphics context backed by the given buffer (no terminal
+     * association — legacy direct construction; capability-sensitive
+     * widgets see {@code terminal() == null} and render their legacy mode).
      *
      * @param buffer the backing screen buffer
      */
     public TextGraphics(ScreenBuffer buffer) {
+        this(buffer, null);
+    }
+
+    /**
+     * Creates a graphics context backed by the given buffer, carrying the
+     * screen's terminal so widgets can read per-connection capabilities
+     * (braille charts, sync output) at paint time.
+     *
+     * @param buffer   the backing screen buffer
+     * @param terminal the backing terminal, or null when unknown
+     */
+    public TextGraphics(ScreenBuffer buffer, Terminal terminal) {
         this.buffer = buffer;
+        this.terminal = terminal;
+    }
+
+    /**
+     * The backing terminal, or null when this graphics was built without
+     * one (legacy constructors). Widgets route capability-sensitive paints
+     * through this — never through a global.
+     *
+     * @return the terminal or null
+     */
+    public Terminal terminal() {
+        return terminal;
     }
 
     /**

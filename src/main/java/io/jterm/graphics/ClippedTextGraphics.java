@@ -33,7 +33,10 @@ public class ClippedTextGraphics extends TextGraphics {
      * @param size   the size of this clipped region
      */
     public ClippedTextGraphics(TextGraphics parent, TerminalPosition offset, TerminalSize size) {
-        super(new ScreenBuffer(size));
+        // Terminal chains down the view tree (Joe, 2026-12-11): capability-
+        // sensitive widgets (braille charts) must read the connection's real
+        // terminal even when drawn through window sub-graphics.
+        super(new ScreenBuffer(size), parent.terminal());
         this.parent = parent;
         this.offset = offset;
     }

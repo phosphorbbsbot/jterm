@@ -132,6 +132,19 @@ public interface Screen extends AutoCloseable {
     }
 
     /**
+     * The underlying terminal of this screen, or null when the backend keeps
+     * it private. Capability-sensitive widgets route their paint through the
+     * terminal handed to them inside TextGraphics — the GUI passes this on
+     * each frame so per-connection flags (braille charts, sync output, color
+     * depth) reach the widget layer without any global state.
+     *
+     * @return the backing terminal, or null when unknown
+     */
+    default io.jterm.core.Terminal getTerminal() {
+        return null;
+    }
+
+    /**
      * Closes the screen, stopping it and closing the underlying terminal.
      *
      * @throws IOException if an I/O error occurs

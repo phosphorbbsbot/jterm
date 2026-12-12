@@ -314,6 +314,21 @@ public class SocketTerminal implements Terminal {
     }
 
     /**
+     * Braille capability rides the wire encoder (Joe, 2026-12-11): this
+     * terminal is braille capable exactly when putCharacter is NOT
+     * translating through the CP437 map — a UTF-8 wire passes the
+     * U+2800–U+28FF dot-grid glyphs through byte-exact, while CP437 has no
+     * braille byte and would degrade every glyph to a space. Declared false
+     * never here; the inverse follows the cp437Mode flag.
+     *
+     * @return true when the connection's wire encodes UTF-8
+     */
+    @Override
+    public boolean brailleCapable() {
+        return !cp437Mode;
+    }
+
+    /**
      * Poll for the next key stroke without blocking indefinitely.
      *
      * @return an Optional containing the key stroke, or empty if none available

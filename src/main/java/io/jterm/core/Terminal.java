@@ -213,6 +213,28 @@ public interface Terminal extends AutoCloseable {
     default void setColorDepth(ColorDepth depth) {}
 
     /**
+     * Returns whether this terminal can render the Unicode braille dot-grid
+     * glyphs (U+2800–U+28FF) — the 2×4-sub-pixel characters charts use to
+     * paint at 8 sub-pixels per cell. The default is {@code false}: an
+     * unknown terminal keeps the legacy half-block bytes (the null law),
+     * both because a CP437 wire cannot encode the glyph at all and because
+     * a mono font without the block would fall back to a misaligned glyph.
+     *
+     * @return true if sub-pixel braille graphics are enabled for this terminal
+     */
+    default boolean brailleCapable() {
+        return false;
+    }
+
+    /**
+     * Sets whether this terminal should be treated as braille capable. The
+     * default implementation is a no-op (mirrors the sync-output flag).
+     *
+     * @param capable true to enable sub-pixel braille graphics
+     */
+    default void setBrailleCapable(boolean capable) {}
+
+    /**
      * Write raw bytes directly to the terminal output.
      *
      * @param data the raw bytes to write

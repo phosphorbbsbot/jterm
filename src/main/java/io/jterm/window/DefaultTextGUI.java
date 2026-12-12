@@ -490,7 +490,7 @@ public class DefaultTextGUI implements TextGUI, WindowManager {
             } else {
                 buf.fill(fillCell);
             }
-            var g = new io.jterm.graphics.TextGraphics(buf);
+            var g = new io.jterm.graphics.TextGraphics(buf, screen.getTerminal());
             for (var window : sortedWindows()) {
                 if (windowsToRemove.contains(window)) continue;
                 sizeWindow(window);

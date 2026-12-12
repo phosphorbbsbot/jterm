@@ -307,6 +307,28 @@ public class MockTerminal implements Terminal {
         this.colorDepth = depth;
     }
 
+    private boolean brailleCapable;
+
+    /**
+     * Return whether this mock terminal renders braille dot-grid graphics.
+     *
+     * @return the braille capability flag, false by default (the null law)
+     */
+    @Override
+    public boolean brailleCapable() {
+        return brailleCapable;
+    }
+
+    /**
+     * Enable or disable braille graphics on this mock terminal.
+     *
+     * @param capable true to let charts paint the 2×4 sub-pixel glyphs
+     */
+    @Override
+    public void setBrailleCapable(boolean capable) {
+        this.brailleCapable = capable;
+    }
+
     /**
      * Return the captured output written to this mock terminal.
      *

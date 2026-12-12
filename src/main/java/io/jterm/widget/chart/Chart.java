@@ -1,6 +1,7 @@
 package io.jterm.widget.chart;
 
 import io.jterm.core.TerminalSize;
+import io.jterm.graphics.BrailleCanvas;
 import io.jterm.graphics.TextGraphics;
 import io.jterm.style.AnsiColor;
 import io.jterm.style.Color;
@@ -216,6 +217,139 @@ public class Chart extends AbstractComponent {
      */
     public boolean isFillAllSeries() {
         return fillAllSeries;
+    }
+
+    // ── Braille sub-pixel rendering (Joe, 2026-12-11) ───────────────────────
+
+    /** Explicit-mode override: null = auto from the terminal's capability (the null law). */
+    private Boolean brailleOverride;
+
+    /**
+     * Forces the LINE/SCATTER render mode. The auto law reads the terminal
+     * at paint time: braille when the terminal is braille capable (UTF-8
+     * wire), legacy half-blocks otherwise — so a CP437 connection (the
+     * MuffinTerm-class clients) keeps today's exact bytes and a UTF-8
+     * connection gets 2×4 sub-pixel resolution. An explicit value here
+     * wins over the terminal (a per-chart kill switch / demo choice).
+     *
+     * @param mode null to restore the auto law, true/false to force
+     */
+    public Chart setBraille(Boolean mode) {
+        this.brailleOverride = mode;
+        invalidate();
+        return this;
+    }
+
+    /** Effective braille verdict for this paint: override first, then the graphics' terminal. */
+    private boolean brailleEffective(TextGraphics g) {
+        if (brailleOverride != null) return brailleOverride;
+        var terminal = g.terminal();
+        return terminal != null && terminal.brailleCapable();
+    }
+
+    /**
+     * LINE series at braille sub-pixel resolution: the whole plot maps to a
+     * 2·pw × 4·ph pixel canvas (one braille dot per pixel = 8 sub-pixels per
+     * cell), the half-block gap/adjacent/fill laws preserved verbatim, and
+     * each cell stamped with the per-segment color of its last-painted
+     * pixel. Only painted cells are stamped — grid dots and axis ticks
+     * survive underneath.
+     */
+    private void drawLineSeriesBraille(TextGraphics g, ChartSeries series, int px, int py, int pw, int ph,
+                                       double yMin, double yMax, TextCell cell, boolean forceLinear) {
+        int n = series.size();
+        var cv = new BrailleCanvas(2 * pw, 4 * ph);
+        var palette = new ArrayList<Color>();
+        int[] sx = new int[n];
+        int[] sy = new int[n];
+        boolean[] gap = new boolean[n];
+
+        for (int i = 0; i < n; i++) {
+            double xFraction = n == 1 ? 0.5 : (double) i / (n - 1);
+            sx[i] = (int) Math.round(2.0 * (xFraction * (pw - 1.0)));
+            Double boxed = series.values().get(i);
+            if (boxed == null) {
+                gap[i] = true;
+                continue;
+            }
+            double yFraction = valueToYFraction(boxed, yMin, yMax, forceLinear);
+            int y = (int) Math.round((1.0 - yFraction) * (4.0 * ph - 1));
+            sy[i] = Math.max(0, Math.min(4 * ph - 1, y));
+        }
+
+        // Segments: identical laws to the half-block draw (fill mode connects
+        // across gap runs; default adjacent-only); color = the segment's
+        // START point.
+        int lastKnown = -1;
+        for (int i = 0; i < n; i++) {
+            if (gap[i]) continue;
+            if (lastKnown >= 0 && (fillAllSeries || i == lastKnown + 1)) {
+                var color = series.colorAt(lastKnown);
+                int idx = palette.indexOf(color) >= 0 ? palette.indexOf(color) : palette.size();
+                if (idx == palette.size()) palette.add(color);
+                cv.line(sx[lastKnown], sy[lastKnown], sx[i], sy[i], idx);
+            }
+            lastKnown = i;
+        }
+        // Markers at data points (own paint order = point color law, as the
+        // half-block markers do).
+        for (int i = 0; i < n; i++) {
+            if (gap[i]) continue;
+            var color = series.colorAt(i);
+            int idx = palette.indexOf(color);
+            if (idx < 0) {
+                palette.add(color);
+                idx = palette.size() - 1;
+            }
+            cv.dot(sx[i], sy[i], idx);
+        }
+
+        // Stamp painted cells only (axis/grid survive beneath), colored by
+        // each cell's last-painted pixel.
+        for (int r = 0; r < ph; r++) {
+            for (int c = 0; c < pw; c++) {
+                Character ch = cv.paintedCell(c, r);
+                if (ch == null) continue;
+                int idx = cv.cellPalette(c, r);
+                var fg = idx < palette.size() ? palette.get(idx) : series.color();
+                g.setCell(px + c, py + r,
+                    new TextCell(String.valueOf(ch), fg, cell.bg(), cell.modifiers()));
+            }
+        }
+    }
+
+    /**
+     * SCATTER at braille resolution: one dot per data point at 2×4 sub-px
+     * precision, point color law unchanged.
+     */
+    private void drawScatterSeriesBraille(TextGraphics g, ChartSeries series, int px, int py, int pw, int ph,
+                                          double yMin, double yMax, TextCell cell, boolean forceLinear) {
+        int n = series.size();
+        var cv = new BrailleCanvas(2 * pw, 4 * ph);
+        var palette = new ArrayList<Color>();
+        for (int i = 0; i < n; i++) {
+            Double boxed = series.values().get(i);
+            if (boxed == null) continue;
+            double xFraction = n == 1 ? 0.5 : (double) i / (n - 1);
+            int x = (int) Math.round(2.0 * (xFraction * (pw - 1.0)));
+            double yFraction = valueToYFraction(boxed, yMin, yMax, forceLinear);
+            int y = (int) Math.round((1.0 - yFraction) * (4.0 * ph - 1.0));
+            y = Math.max(0, Math.min(4 * ph - 1, y));
+            var color = series.colorAt(i);
+            int idx = palette.indexOf(color);
+            if (idx < 0) { palette.add(color); idx = palette.size() - 1; }
+            cv.dot(x, y, idx);
+        }
+        for (int r = 0; r < ph; r++) {
+            for (int c = 0; c < pw; c++) {
+                Character ch = cv.paintedCell(c, r);
+                if (ch == null) continue;
+                int idx = cv.cellPalette(c, r);
+                var fg = idx < palette.size() ? palette.get(idx) : series.color();
+                g.setCell(px + c, py + r,
+                    new TextCell(String.valueOf(ch), fg, cell.bg(), cell.modifiers()));
+            }
+        }
     }
 
     /**
@@ -808,9 +942,21 @@ public class Chart extends AbstractComponent {
         var valueCell = new TextCell(' ', series.color(), bg, SGR.BOLD);
 
         switch (series.type()) {
-            case LINE -> drawLineSeries(g, series, px, py, pw, ph, yMin, yMax, valueCell, secondaryLinear);
+            case LINE -> {
+                if (brailleEffective(g)) {
+                    drawLineSeriesBraille(g, series, px, py, pw, ph, yMin, yMax, valueCell, secondaryLinear);
+                } else {
+                    drawLineSeries(g, series, px, py, pw, ph, yMin, yMax, valueCell, secondaryLinear);
+                }
+            }
             case BAR -> drawBarSeries(g, series, px, py, pw, ph, yMin, yMax, valueCell, secondaryLinear);
-            case SCATTER -> drawScatterSeries(g, series, px, py, pw, ph, yMin, yMax, valueCell, secondaryLinear);
+            case SCATTER -> {
+                if (brailleEffective(g)) {
+                    drawScatterSeriesBraille(g, series, px, py, pw, ph, yMin, yMax, valueCell, secondaryLinear);
+                } else {
+                    drawScatterSeries(g, series, px, py, pw, ph, yMin, yMax, valueCell, secondaryLinear);
+                }
+            }
         }
     }
 

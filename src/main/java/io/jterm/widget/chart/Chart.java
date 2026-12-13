@@ -692,8 +692,11 @@ public class Chart extends AbstractComponent {
             // Draw axis tick
             g.setCell(px - 1, y, axisCell.withCharacter('┤'));
 
-            // Draw grid line (dashed) — skip top and bottom edges
-            if (showGrid && value != ticks[0] && value != ticks[ticks.length - 1]) {
+            // Draw grid line (dashed) — skip top and bottom edges. In braille
+            // mode the dots read as horizontal hairlines between the sub-pixel
+            // rows (Joe 12/13), so the dashed grid paints legacy-only.
+            if (showGrid && !brailleEffective(g)
+                && value != ticks[0] && value != ticks[ticks.length - 1]) {
                 for (int c = px; c < px + pw; c++) {
                     if ((c - px) % 2 == 0) {
                         g.setCell(c, y, gridCell.withCharacter('·'));

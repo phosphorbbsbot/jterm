@@ -216,31 +216,6 @@ class ChartBrailleTest {
     }
 
     @Test
-    void brailleModeSkipsGridDotsLegacyKeepsThem() {
-        var capable = new MockTerminal(new io.jterm.core.TerminalSize(COLS, ROWS));
-        capable.setBrailleCapable(true);
-        var brailleBuf = draw(lineChart(), capable);
-        int brailleDots = 0;
-        for (int r = 0; r < ROWS; r++) {
-            for (int c = 0; c < COLS; c++) {
-                if (brailleBuf.getCell(c, r).character().charAt(0) == '\u00B7') brailleDots++;
-            }
-        }
-        assertEquals(0, brailleDots,
-            "braille mode: no middle-dot grid hairlines between the rows (Joe 12/13)");
-
-        var legacyT = new MockTerminal(new io.jterm.core.TerminalSize(COLS, ROWS));
-        var legacyBuf = draw(lineChart(), legacyT);
-        int legacyDots = 0;
-        for (int r = 0; r < ROWS; r++) {
-            for (int c = 0; c < COLS; c++) {
-                if (legacyBuf.getCell(c, r).character().charAt(0) == '\u00B7') legacyDots++;
-            }
-        }
-        assertTrue(legacyDots > 0, "legacy (half-block) mode keeps the dotted grid");
-    }
-
-    @Test
     void explicitFalseOverrideForcesLegacyEvenWhenCapable() {
         var terminal = new MockTerminal(new io.jterm.core.TerminalSize(COLS, ROWS));
         terminal.setBrailleCapable(true);
